@@ -2,8 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   normalize, matchesQuery, isTypingTarget, isOwnMutation,
-  resolveTheme, nextThemePref, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
-  parseAmount, parseRowAmount, formatAmount, savingsRate, countUp, institutionOptions,
+  resolveTheme, nextThemePref, revealRadius, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
+  parseAmount, parseRowAmount, formatAmount, savingsRate, cashflowBreakdown, categoryTone, countUp, institutionOptions,
   matchesRowFilters, summarizeFilteredRows, filterCommands, spendLevels,
   ratiosToMax, formatYenCompact, shortDateLabel, parseColor, seriesColor, isStackTop, netSeries,
   keyAction, isModalOpen, wrapBesideBars, styleChart,
@@ -742,4 +742,80 @@ test('keyAction: コマンドパレット（⌘K/Ctrl+K）・パレット内操�
   assert.equal(keyAction({ key: 'c', shiftKey: true, target: body }, input), null);
   assert.equal(keyAction({ key: 'u', target: input }, input), null); // 入力中は奪わない
   assert.equal(keyAction({ key: '[', target: body }, input, true), null); // モーダル開時は奪わない
+});
+
+test('revealRadius: クリック位置から画面四隅までの最大距離を整数に切り上げて返す', () => {
+  assert.equal(revealRadius(0, 0, 300, 400), 500);
+  assert.equal(revealRadius(150, 200, 300, 400), 250);
+  assert.equal(revealRadius(300, 400, 300, 400), 500);
+  assert.equal(revealRadius(10, 10, 100, 100), 128);
+});
+
+test('cashflowBreakdown: 黒字時は支出と貯蓄余力、赤字時は収入内と超過分を算出し、収入 0 以下や無効値は null', () => {
+  assert.deepEqual(cashflowBreakdown(400000, -280000), { spendPct: 70, savePct: 30, overPct: 0, status: 'surplus' });
+  assert.deepEqual(cashflowBreakdown(400000, 0), { spendPct: 0, savePct: 100, overPct: 0, status: 'surplus' });
+  assert.deepEqual(cashflowBreakdown(200000, 200000), { spendPct: 100, savePct: 0, overPct: 0, status: 'surplus' });
+  assert.deepEqual(cashflowBreakdown(200000, -250000), { spendPct: 80, savePct: 0, overPct: 20, status: 'deficit' });
+  assert.equal(cashflowBreakdown(0, -10000), null);
+  assert.equal(cashflowBreakdown(-1000, -1000), null);
+  assert.equal(cashflowBreakdown(NaN, -1000), null);
+  assert.equal(cashflowBreakdown(200000, null), null);
+  assert.equal(cashflowBreakdown(200000, NaN), null);
+});
+
+test('categoryTone: 大項目名から視覚識別用のトーンキーを返し、未定義・空は neutral', () => {
+  assert.equal(categoryTone('食費'), 'coral');
+  assert.equal(categoryTone('日用品'), 'teal');
+  assert.equal(categoryTone('交通費'), 'sky');
+  assert.equal(categoryTone('水道・光熱費'), 'indigo');
+  assert.equal(categoryTone('趣味・娯楽'), 'violet');
+  assert.equal(categoryTone('健康・医療'), 'emerald');
+  assert.equal(categoryTone('収入'), 'income');
+  assert.equal(categoryTone('振替'), 'slate');
+  assert.equal(categoryTone('未分類'), 'warn');
+  assert.equal(categoryTone('特別な支出'), 'neutral');
+  assert.equal(categoryTone(''), 'neutral');
+  assert.equal(categoryTone(null), 'neutral');
+});
+
+test('styleChart: 面グラフ（line + fill）は縦グラデーション関数を設定し、凡例・フォールバック・borderColor のみ指定にも対応する', (t) => {
+  chartEnv(t, { dark: true });
+  const chart = {
+    config: {
+      type: 'line',
+      options: { scales: { y: { stacked: true } } },
+      data: {
+        datasets: [
+          { label: '預金', data: [100, 200], fill: true, backgroundColor: '#2881D7' },
+          { label: '投信', data: [50, 80], fill: true, borderColor: '#16A34A' },
+        ],
+      },
+    },
+  };
+  styleChart(chart);
+  const bg0 = chart.config.data.datasets[0].backgroundColor;
+  const bg1 = chart.config.data.datasets[1].backgroundColor;
+  assert.equal(typeof bg0, 'function');
+  assert.equal(typeof bg1, 'function');
+  // 凡例・ツールチップ等（dataset 以外）は不透明単色
+  assert.equal(bg0({ type: 'legend' }), 'rgba(40, 129, 215, 1)');
+  // chartArea が無ければ半透明単色フォールバック
+  assert.equal(bg0({ type: 'dataset' }), 'rgba(40, 129, 215, 0.28)');
+  const stops = [];
+  const grad = bg0({
+    type: 'dataset',
+    chart: {
+      chartArea: { top: 0, bottom: 200 },
+      ctx: { createLinearGradient: () => ({ addColorStop: (p, c) => stops.push([p, c]) }) },
+    },
+  });
+  assert.equal(typeof grad.addColorStop, 'function');
+  assert.equal(stops.length, 2);
+  assert.equal(stops[0][0], 0);
+  assert.equal(stops[1][0], 1);
+  // 積み上げ下層でも視認できる十分な不透明度を保つ
+  assert.match(stops[1][1], /0\.2\)$/);
+  // borderColor のみ指定された系列も mfxBg に取り込まれてクラッシュしない
+  assert.equal(chart.config.data.datasets[1].mfxBg, '#16A34A');
+  assert.equal(bg1({ type: 'legend' }), 'rgba(22, 163, 74, 1)');
 });
