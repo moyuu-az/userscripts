@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MoneyForward ME Tweaks
 // @namespace    https://github.com/moyuu-az/userscripts
-// @version      0.4.2
-// @description  サイドバーとダークモードのある見た目に作り直し、入出金の絞り込み・未分類の強調・←→キーでの月移動を足す
+// @version      1.0.0
+// @description  Money Forward ME をモダンなデザインと画面構成に刷新し、折りたたみサイドバー・コマンドパレット・高機能な入出金フィルタ・ダークモード・グラフ改善を提供する
 // @match        https://moneyforward.com/*
 // @grant        none
 // @run-at       document-start
@@ -15,11 +15,20 @@
   const ROW_SELECTOR = '#cf-detail-table tbody tr';
   const THEME_KEY = 'mfx-theme';
   const CAL_KEY = 'mfx-calendar-open';
+  const SIDEBAR_KEY = 'mfx-sidebar-collapsed';
   const THEME_LABELS = { auto: '自動', light: 'ライト', dark: 'ダーク' };
+
+  // 入出金ページのフィルタ状態（画面を開いている間保持する）
+  const cfState = {
+    kind: 'all', // 'all' | 'uncategorized' | 'expense' | 'income'
+    hideTransfer: false,
+    category: '',
+    institution: '',
+  };
 
   // NFKC で全角英数を半角に寄せ、カンマを外して「1000」で「1,000」にも当たるようにする
   function normalize(text) {
-    return text.normalize('NFKC').toLowerCase().replace(/,/g, '').replace(/\s+/g, ' ');
+    return String(text ?? '').normalize('NFKC').toLowerCase().replace(/,/g, '').replace(/\s+/g, ' ');
   }
 
   // 空白区切りの語をすべて含む行だけを残す（AND 検索）
@@ -99,7 +108,8 @@
   }
 
   function isLightBorder(c) {
-    return !!c && c.a > 0 && luminance(c) > 0.5;
+    // ダークモードで使う半透明白（rgba(255,255,255,.09/.16) 等）は暗背景上で暗い枠線なので除外する
+    return !!c && c.a >= 0.35 && luminance(c) > 0.5;
   }
 
   // 幅のある辺の色だけを見る。幅 0 の辺の色は文字色（currentColor）なので、明るい文字の要素では
@@ -108,6 +118,87 @@
     return ['Top', 'Right', 'Bottom', 'Left'].some(
       (side) => parseFloat(cs[`border${side}Width`]) > 0 && isLightBorder(parseRgb(cs[`border${side}Color`])),
     );
+  }
+
+  // --- 金額・集計・フィルタの純粋関数 ---
+
+  // 月次収支の「1,234円」とカレンダーの「-1,234」の両方を読む
+  function parseAmount(text) {
+    const m = /^([-−]?)(\d[\d,]*)円?$/.exec(String(text ?? '').trim());
+    return m ? (m[1] ? -1 : 1) * Number(m[2].replace(/,/g, '')) : null;
+  }
+
+  // 明細テーブルの金額セル用。「-1,234円」「+5,000」「10,000 (振替)」「50,000（振替）」のように記号や注記が付く文字列から数値を取り出す
+  function parseRowAmount(text) {
+    const m = /^([+−-]?)(\d[\d,]*)(?:円|\s|\(|（|$)/.exec(String(text ?? '').trim());
+    if (!m) return null;
+    const sign = m[1] === '-' || m[1] === '−' ? -1 : 1;
+    return sign * Number(m[2].replace(/,/g, '')) || 0;
+  }
+
+  function formatAmount(n) {
+    const r = Math.round(n);
+    return `${r < 0 ? '-' : ''}${Math.abs(r).toLocaleString('ja-JP')}円`;
+  }
+
+  // 貯蓄率（収支 ÷ 収入 × 100）。収入が 0 以下の月は算出不能なので null
+  function savingsRate(income, balance) {
+    if (!Number.isFinite(income) || !Number.isFinite(balance) || income <= 0) return null;
+    return Math.round((balance / income) * 1000) / 10 || 0;
+  }
+
+  // 選択肢は件数の多い順。よく使う口座・カテゴリほど上に来る
+  function institutionOptions(names) {
+    const counts = new Map();
+    for (const name of names) if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ja'));
+  }
+
+  // 明細 1 行が複合フィルタ条件に合うか判定する
+  function matchesRowFilters(row, filters = {}) {
+    const { query = '', institution = '', category = '', kind = 'all', hideTransfer = false } = filters;
+    if (hideTransfer && row.isTransfer) return false;
+    if (kind === 'uncategorized' && !row.isUncategorized) return false;
+    if (kind === 'expense' && !(row.amount !== null && row.amount < 0)) return false;
+    if (kind === 'income' && !(row.amount !== null && row.amount > 0)) return false;
+    if (institution && row.institution !== institution) return false;
+    if (category && row.category !== category) return false;
+    return matchesQuery(row.text ?? '', query);
+  }
+
+  // 表示中の明細行の金額を集計する。振替や計算対象外（mf-grayout）は件数に含めつつ合計額から除く
+  function summarizeFilteredRows(rows) {
+    let income = 0;
+    let expense = 0;
+    let excludedCount = 0;
+    for (const row of rows) {
+      if (row.isExcluded || row.isTransfer || row.amount === null) {
+        if (row.isExcluded || row.isTransfer) excludedCount++;
+        continue;
+      }
+      if (row.amount > 0) income += row.amount;
+      else if (row.amount < 0) expense += Math.abs(row.amount);
+    }
+    return { count: rows.length, income, expense, net: income - expense, excludedCount };
+  }
+
+  // コマンドパレットの検索・ランキング（タイトル前方一致 → タイトル部分一致 → グループ/キーワード一致）
+  function filterCommands(commands, query) {
+    const q = normalize(query).trim();
+    if (!q) return commands.slice();
+    const terms = q.split(' ').filter(Boolean);
+    const scored = [];
+    for (const cmd of commands) {
+      const titleNorm = normalize(cmd.title);
+      const fullNorm = normalize(`${cmd.title} ${cmd.group ?? ''} ${cmd.keywords ?? ''}`);
+      if (!terms.every((t) => fullNorm.includes(t))) continue;
+      let score = 1;
+      if (titleNorm.startsWith(q)) score = 3;
+      else if (terms.every((t) => titleNorm.includes(t))) score = 2;
+      scored.push({ cmd, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((s) => s.cmd);
   }
 
   // --- ページの処理 ---
@@ -128,90 +219,308 @@
     return [...tr.cells].map(cellText).join(' ');
   }
 
-  // 選択肢は件数の多い順。よく使う口座ほど上に来る
-  function institutionOptions(names) {
-    const counts = new Map();
-    for (const name of names) if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
-    return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ja'));
+  function updateSelectOptions(select, options, emptyLabel) {
+    const key = options.map((o) => `${o.name}\t${o.count}`).join('\n');
+    if (select.dataset.mfxKey === key) return select.value;
+    select.dataset.mfxKey = key;
+    const prev = select.value;
+    select.replaceChildren(
+      new Option(emptyLabel, ''),
+      ...options.map((o) => new Option(`${o.name}（${o.count}件）`, o.name)),
+    );
+    // 選んでいた項目が新しい月にないときは「全て」に戻す。見えない値で絞り込んだままにしない
+    select.value = options.some((o) => o.name === prev) ? prev : '';
+    return select.value;
   }
 
-  // 保有金融機関の見出しに選択欄を置く。選択肢は表の行から作るので、月を切り替えるたびに作り直す
-  function ensureInstitutionFilter(rows) {
-    const th = document.querySelector('#cf-detail-table thead th.serv');
-    if (!th) return null;
-    let select = th.querySelector('#mfx-inst');
-    if (!select) {
-      const box = document.createElement('div');
-      box.className = 'mfx-inst-box mfx-own';
-      // 見出しのクリックは並べ替えになるので、選択欄の操作を見出しまで伝えない
-      for (const type of ['click', 'mousedown']) box.addEventListener(type, (e) => e.stopPropagation());
-      select = document.createElement('select');
-      select.id = 'mfx-inst';
-      select.setAttribute('aria-label', '保有金融機関で絞り込む');
-      select.addEventListener('change', refresh);
-      box.append(select);
-      th.append(box);
+  // 入出金ページの統合フィルタ＆アクションバーを構築する
+  function ensureFilterToolbar() {
+    const table = document.querySelector('#cf-detail-table');
+    if (!table) return null;
+    let toolbar = document.querySelector('#mfx-toolbar');
+    if (toolbar) return toolbar;
+
+    toolbar = document.createElement('div');
+    toolbar.id = 'mfx-toolbar';
+    toolbar.className = 'mfx-toolbar mfx-own';
+
+    // 上段: 検索入力 + 大項目 + 口座 + リセット
+    const topRow = document.createElement('div');
+    topRow.className = 'mfx-toolbar-top';
+
+    const searchWrap = document.createElement('div');
+    searchWrap.className = 'mfx-search-wrap';
+    searchWrap.innerHTML = `<span class="mfx-search-icon" aria-hidden="true">${icon(ICONS.search)}</span>`;
+
+    const input = document.createElement('input');
+    input.id = 'mfx-filter';
+    input.type = 'search';
+    input.placeholder = '内容・カテゴリ・金額・メモで絞り込み（空白で AND）';
+    input.setAttribute('aria-label', '入出金を絞り込む');
+    input.addEventListener('input', applyFilterOnly);
+
+    const kbdHint = document.createElement('kbd');
+    kbdHint.className = 'mfx-kbd mfx-search-kbd';
+    kbdHint.textContent = '/';
+    kbdHint.setAttribute('aria-hidden', 'true');
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.id = 'mfx-filter-clear';
+    clearBtn.className = 'mfx-icon-btn mfx-search-clear';
+    clearBtn.setAttribute('aria-label', '検索語を消去');
+    clearBtn.innerHTML = icon(ICONS.close);
+    clearBtn.addEventListener('click', () => {
+      input.value = '';
+      input.focus();
+      applyFilterOnly();
+    });
+
+    searchWrap.append(input, clearBtn, kbdHint);
+
+    const catSelect = document.createElement('select');
+    catSelect.id = 'mfx-cat';
+    catSelect.className = 'mfx-select';
+    catSelect.setAttribute('aria-label', '大項目で絞り込む');
+    catSelect.addEventListener('change', () => {
+      cfState.category = catSelect.value;
+      applyFilterOnly();
+    });
+
+    const instSelect = document.createElement('select');
+    instSelect.id = 'mfx-inst';
+    instSelect.className = 'mfx-select';
+    instSelect.setAttribute('aria-label', '保有金融機関で絞り込む');
+    instSelect.addEventListener('change', () => {
+      cfState.institution = instSelect.value;
+      applyFilterOnly();
+    });
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.id = 'mfx-filter-reset';
+    resetBtn.className = 'mfx-reset-btn';
+    resetBtn.textContent = '条件をクリア';
+    resetBtn.hidden = true;
+    resetBtn.addEventListener('click', resetCfFilters);
+
+    topRow.append(searchWrap, catSelect, instSelect, resetBtn);
+
+    // 下段: クイックフィルタチップ + 振替除外 + リアルタイム集計
+    const bottomRow = document.createElement('div');
+    bottomRow.className = 'mfx-toolbar-bottom';
+
+    const chips = document.createElement('div');
+    chips.className = 'mfx-chips';
+    chips.setAttribute('role', 'group');
+    chips.setAttribute('aria-label', '取引種別で絞り込む');
+
+    const chipDefs = [
+      { kind: 'all', label: 'すべて' },
+      { kind: 'uncategorized', label: '未分類', badge: true },
+      { kind: 'expense', label: '支出' },
+      { kind: 'income', label: '収入' },
+    ];
+    for (const def of chipDefs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mfx-chip';
+      btn.dataset.kind = def.kind;
+      btn.setAttribute('aria-pressed', String(cfState.kind === def.kind));
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = def.label;
+      btn.append(labelSpan);
+      if (def.badge) {
+        const badge = document.createElement('span');
+        badge.className = 'mfx-chip-badge';
+        badge.id = 'mfx-uncat-badge';
+        badge.hidden = true;
+        btn.append(badge);
+      }
+      btn.addEventListener('click', () => {
+        cfState.kind = def.kind;
+        applyFilterOnly();
+      });
+      chips.append(btn);
     }
-    const options = institutionOptions(rows.map((tr) => cellText(tr.cells[th.cellIndex])));
-    const key = options.map((o) => `${o.name}\t${o.count}`).join('\n');
-    if (select.dataset.mfxKey !== key) {
-      select.dataset.mfxKey = key;
-      const value = select.value;
-      select.replaceChildren(new Option('全て', ''), ...options.map((o) => new Option(`${o.name}（${o.count}件）`, o.name)));
-      // 選んでいた口座が新しい月にないときは「全て」に戻る。見えない値で絞り込んだままにしない
-      select.value = options.some((o) => o.name === value) ? value : '';
-    }
-    return { select, index: th.cellIndex };
+
+    const transferBtn = document.createElement('button');
+    transferBtn.type = 'button';
+    transferBtn.id = 'mfx-hide-transfer';
+    transferBtn.className = 'mfx-chip mfx-chip-toggle';
+    transferBtn.setAttribute('aria-pressed', String(cfState.hideTransfer));
+    transferBtn.textContent = '振替を隠す';
+    transferBtn.addEventListener('click', () => {
+      cfState.hideTransfer = !cfState.hideTransfer;
+      applyFilterOnly();
+    });
+
+    const summary = document.createElement('div');
+    summary.className = 'mfx-live-summary';
+    summary.id = 'mfx-live-summary';
+    summary.setAttribute('aria-live', 'polite');
+
+    bottomRow.append(chips, transferBtn, summary);
+    toolbar.append(topRow, bottomRow);
+    table.before(toolbar);
+    return toolbar;
+  }
+
+  function hasActiveCfFilters() {
+    const query = document.querySelector('#mfx-filter')?.value ?? '';
+    return !!(query || cfState.kind !== 'all' || cfState.hideTransfer || cfState.category || cfState.institution);
+  }
+
+  function resetCfFilters() {
+    const input = document.querySelector('#mfx-filter');
+    if (input) input.value = '';
+    cfState.kind = 'all';
+    cfState.hideTransfer = false;
+    cfState.category = '';
+    cfState.institution = '';
+    const cat = document.querySelector('#mfx-cat');
+    const inst = document.querySelector('#mfx-inst');
+    if (cat) cat.value = '';
+    if (inst) inst.value = '';
+    applyFilterOnly();
+  }
+
+  function toggleUncategorizedFilter() {
+    if (!document.querySelector('#cf-detail-table')) return false;
+    cfState.kind = cfState.kind === 'uncategorized' ? 'all' : 'uncategorized';
+    applyFilterOnly();
+    return true;
+  }
+
+  // 検索・フィルタ操作時に TreeWalker を毎打鍵走らせないよう、行の解析結果をキャッシュする（外部 DOM 変化時に破棄）
+  let rowCache = new WeakMap();
+
+  function parseTableRow(tr, instIdx) {
+    const cached = rowCache.get(tr);
+    if (cached && cached.instIdx === instIdx) return cached;
+    const text = rowText(tr);
+    const category = cellText(tr.querySelector('td.lctg'));
+    const institution = instIdx >= 0 ? cellText(tr.cells[instIdx]) : '';
+    const amount = parseRowAmount(cellText(tr.querySelector('td.amount')));
+    const isUncategorized = category === '未分類';
+    const isTransfer = text.includes('(振替)') || tr.classList.contains('transfer');
+    const isExcluded = tr.classList.contains('mf-grayout');
+    const entry = { tr, instIdx, text, category, institution, amount, isUncategorized, isTransfer, isExcluded };
+    rowCache.set(tr, entry);
+    return entry;
   }
 
   function applyRows(query) {
-    let shown = 0;
     const rows = [...document.querySelectorAll(ROW_SELECTOR)];
-    const inst = ensureInstitutionFilter(rows);
-    rows.forEach((tr) => {
-      tr.classList.toggle('mfx-uncategorized', cellText(tr.querySelector('td.lctg')) === '未分類');
-      const hit = matchesQuery(rowText(tr), query) && (!inst?.select.value || cellText(tr.cells[inst.index]) === inst.select.value);
-      tr.classList.toggle('mfx-hidden', !hit);
-      if (hit) shown++;
-    });
-    return { shown, total: rows.length, filtered: !!(query || inst?.select.value) };
+    const instTh = document.querySelector('#cf-detail-table thead th.serv');
+    const instIdx = instTh ? instTh.cellIndex : -1;
+    const parsed = rows.map((tr) => parseTableRow(tr, instIdx));
+
+    const instSelect = document.querySelector('#mfx-inst');
+    if (instSelect) {
+      cfState.institution = updateSelectOptions(
+        instSelect,
+        institutionOptions(parsed.map((r) => r.institution)),
+        '口座: すべて',
+      );
+    }
+
+    const catSelect = document.querySelector('#mfx-cat');
+    if (catSelect) {
+      cfState.category = updateSelectOptions(
+        catSelect,
+        institutionOptions(parsed.map((r) => r.category)),
+        '大項目: すべて',
+      );
+    }
+
+    const filters = {
+      query,
+      institution: cfState.institution,
+      category: cfState.category,
+      kind: cfState.kind,
+      hideTransfer: cfState.hideTransfer,
+    };
+
+    const visibleRows = [];
+    let uncatCount = 0;
+    for (const r of parsed) {
+      if (r.isUncategorized) uncatCount++;
+      r.tr.classList.toggle('mfx-uncategorized', r.isUncategorized);
+      r.tr.classList.toggle('mfx-transfer-row', r.isTransfer);
+      const hit = matchesRowFilters(r, filters);
+      r.tr.classList.toggle('mfx-hidden', !hit);
+      if (hit) visibleRows.push(r);
+    }
+
+    const filtered = !!(query || cfState.institution || cfState.category || cfState.kind !== 'all' || cfState.hideTransfer);
+    const stats = summarizeFilteredRows(visibleRows);
+    return { shown: visibleRows.length, total: parsed.length, filtered, uncatCount, stats };
   }
 
-  function ensureFilterBox() {
-    const table = document.querySelector('#cf-detail-table');
-    if (!table) return null;
-    let input = document.querySelector('#mfx-filter');
-    if (input) return input;
+  function updateToolbarUI({ shown, total, filtered, uncatCount, stats }) {
+    const toolbar = document.querySelector('#mfx-toolbar');
+    if (!toolbar) return;
 
-    const box = document.createElement('div');
-    box.className = 'mfx-filter-box mfx-own';
-    input = document.createElement('input');
-    input.id = 'mfx-filter';
-    input.type = 'search';
-    input.placeholder = '絞り込み（内容・カテゴリ・金額・メモ。空白区切りで AND）  / キーで移動、Esc で消去';
-    input.setAttribute('aria-label', '入出金を絞り込む');
-    const count = document.createElement('span');
-    count.className = 'mfx-count';
-    count.setAttribute('aria-live', 'polite');
-    box.append(input, count);
-    table.before(box);
-    input.addEventListener('input', refresh);
-    return input;
+    const input = toolbar.querySelector('#mfx-filter');
+    const clearBtn = toolbar.querySelector('#mfx-filter-clear');
+    const kbdHint = toolbar.querySelector('.mfx-search-kbd');
+    const hasQuery = !!(input?.value);
+    if (clearBtn) clearBtn.hidden = !hasQuery;
+    if (kbdHint) kbdHint.hidden = hasQuery;
+
+    toolbar.querySelectorAll('.mfx-chip[data-kind]').forEach((btn) => {
+      const active = btn.dataset.kind === cfState.kind;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    const badge = toolbar.querySelector('#mfx-uncat-badge');
+    if (badge) {
+      badge.hidden = uncatCount === 0;
+      setText(badge, String(uncatCount));
+    }
+
+    const transferBtn = toolbar.querySelector('#mfx-hide-transfer');
+    if (transferBtn) {
+      transferBtn.classList.toggle('is-active', cfState.hideTransfer);
+      transferBtn.setAttribute('aria-pressed', String(cfState.hideTransfer));
+    }
+
+    const resetBtn = toolbar.querySelector('#mfx-filter-reset');
+    if (resetBtn) resetBtn.hidden = !filtered;
+
+    const summary = toolbar.querySelector('#mfx-live-summary');
+    if (!summary) return;
+    if (!filtered) {
+      const uncatPart = uncatCount > 0 ? `<span class="mfx-live-warn">未分類 ${uncatCount}件</span>` : '';
+      const html = `<span class="mfx-live-count">全 ${total} 件</span>${uncatPart}`;
+      if (summary.dataset.mfxHtml !== html) {
+        summary.dataset.mfxHtml = html;
+        summary.innerHTML = html;
+      }
+      return;
+    }
+
+    const parts = [`<span class="mfx-live-count">${shown} / ${total} 件</span>`];
+    if (stats.expense > 0) parts.push(`<span class="mfx-live-pill is-minus">支出 -${formatAmount(stats.expense)}</span>`);
+    if (stats.income > 0) parts.push(`<span class="mfx-live-pill is-plus">収入 +${formatAmount(stats.income)}</span>`);
+    if (stats.income > 0 && stats.expense > 0) {
+      const cls = stats.net >= 0 ? 'is-plus' : 'is-minus';
+      parts.push(`<span class="mfx-live-pill ${cls}">収支 ${stats.net > 0 ? '+' : ''}${formatAmount(stats.net)}</span>`);
+    }
+    if (stats.excludedCount > 0) {
+      parts.push(`<span class="mfx-live-note">振替・対象外 ${stats.excludedCount}件除く</span>`);
+    }
+    const html = parts.join('');
+    if (summary.dataset.mfxHtml !== html) {
+      summary.dataset.mfxHtml = html;
+      summary.innerHTML = html;
+    }
   }
 
   function setText(el, text) {
-    if (el.textContent !== text) el.textContent = text;
-  }
-
-  // 月次収支の「1,234円」とカレンダーの「-1,234」の両方を読む
-  function parseAmount(text) {
-    const m = /^([-−]?)(\d[\d,]*)円?$/.exec(text.trim());
-    return m ? (m[1] ? -1 : 1) * Number(m[2].replace(/,/g, '')) : null;
-  }
-
-  function formatAmount(n) {
-    const r = Math.round(n);
-    return `${r < 0 ? '-' : ''}${Math.abs(r).toLocaleString('ja-JP')}円`;
+    if (el && el.textContent !== text) el.textContent = text;
   }
 
   const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -237,7 +546,7 @@
     requestAnimationFrame(step);
   }
 
-  // 月次収支の表（当月収入・支出・収支）を数字のカードにする。月を切り替えると MF が表を差し替えるので毎回読み直す
+  // 月次収支の表（当月収入・支出・収支）をモダンな KPI カードにする。月を切り替えると MF が表を差し替えるので毎回読み直す
   function renderSummary() {
     const source = document.querySelector('#monthly_total_table_kakeibo');
     const calendar = document.querySelector('#kakeibo .mf-col-custom-body');
@@ -249,28 +558,73 @@
       summary = document.createElement('div');
       summary.id = 'mfx-summary';
       summary.className = 'mfx-own';
-      for (let i = 0; i < 3; i++) {
+      const kinds = [
+        { cls: 'is-income', iconPath: ICONS.arrowUpRight },
+        { cls: 'is-expense', iconPath: ICONS.arrowDownRight },
+        { cls: 'is-balance', iconPath: ICONS.wallet },
+      ];
+      for (const k of kinds) {
         const stat = document.createElement('div');
-        stat.className = 'mfx-stat';
-        stat.innerHTML = '<div class="mfx-stat-label"></div><div class="mfx-stat-value"></div>';
+        stat.className = `mfx-stat ${k.cls}`;
+        stat.innerHTML =
+          `<div class="mfx-stat-head">`
+          + `<span class="mfx-stat-label"></span>`
+          + `<span class="mfx-stat-icon" aria-hidden="true">${icon(k.iconPath)}</span>`
+          + `</div>`
+          + `<div class="mfx-stat-value"></div>`
+          + `<div class="mfx-stat-sub"></div>`;
         summary.append(stat);
       }
+
+      const actions = document.createElement('div');
+      actions.className = 'mfx-summary-actions';
+
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.id = 'mfx-cal-toggle';
       toggle.addEventListener('click', () => setCalendarOpen(!document.documentElement.classList.contains('mfx-cal-open')));
-      summary.append(toggle);
+      actions.append(toggle);
+      summary.append(actions);
+
       calendar.before(summary);
       setCalendarOpen(readStorage(CAL_KEY) === '1');
     }
 
     const labels = source.querySelectorAll('thead th');
     const cells = source.querySelectorAll('tbody td');
+    const values = [0, 1, 2].map((i) => parseAmount(cells[i * 2]?.textContent.trim() ?? ''));
+    const [incomeVal, expenseVal, balanceVal] = values;
+
     summary.querySelectorAll('.mfx-stat').forEach((stat, i) => {
       const cell = cells[i * 2];
-      setText(stat.firstChild, labels[i * 2]?.textContent.trim() ?? '');
-      countUp(stat.lastChild, cell?.textContent.trim() ?? '');
-      stat.lastChild.className = `mfx-stat-value ${cell?.className ?? ''}`;
+      const labelEl = stat.querySelector('.mfx-stat-label');
+      const valueEl = stat.querySelector('.mfx-stat-value');
+      const subEl = stat.querySelector('.mfx-stat-sub');
+      setText(labelEl, labels[i * 2]?.textContent.trim() ?? '');
+      countUp(valueEl, cell?.textContent.trim() ?? '');
+      valueEl.className = `mfx-stat-value ${cell?.className ?? ''}`;
+
+      if (i === 1 && incomeVal > 0 && expenseVal !== null) {
+        const spendPct = Math.min(100, Math.round((Math.abs(expenseVal) / incomeVal) * 100));
+        const rawPct = Math.round((Math.abs(expenseVal) / incomeVal) * 1000) / 10;
+        const html = `<span class="mfx-stat-meta">収入比 ${rawPct}%</span><span class="mfx-stat-meter"><span class="mfx-stat-meter-fill" style="width:${spendPct}%"></span></span>`;
+        if (subEl.dataset.mfxHtml !== html) {
+          subEl.dataset.mfxHtml = html;
+          subEl.innerHTML = html;
+        }
+      } else if (i === 2) {
+        const rate = savingsRate(incomeVal, balanceVal);
+        const html = rate !== null
+          ? `<span class="mfx-rate-badge ${rate >= 0 ? 'is-good' : 'is-bad'}">${rate >= 0 ? `貯蓄率 ${rate}%` : `赤字 ${Math.abs(rate)}%`}</span>`
+          : '';
+        if (subEl.dataset.mfxHtml !== html) {
+          subEl.dataset.mfxHtml = html;
+          subEl.innerHTML = html;
+        }
+      } else if (subEl.innerHTML) {
+        subEl.dataset.mfxHtml = '';
+        subEl.innerHTML = '';
+      }
     });
   }
 
@@ -310,7 +664,7 @@
     writeStorage(CAL_KEY, open ? '1' : '0');
     const toggle = document.querySelector('#mfx-cal-toggle');
     if (toggle) {
-      toggle.textContent = open ? 'カレンダーを隠す' : 'カレンダーを表示';
+      toggle.innerHTML = `${icon(ICONS.calendar)}<span>${open ? 'カレンダーを隠す' : 'カレンダーを表示'}</span>`;
       toggle.setAttribute('aria-expanded', String(open));
     }
     // 隠れている間に描画されたカレンダーは幅 0 で列幅を固定しているので、表示したら計算し直させる
@@ -321,28 +675,53 @@
     }
   }
 
+  function applyFilterOnly() {
+    const toolbar = ensureFilterToolbar();
+    if (!toolbar) return;
+    const input = toolbar.querySelector('#mfx-filter');
+    const result = applyRows(input?.value ?? '');
+    updateToolbarUI(result);
+  }
+
   function refresh() {
     hookCharts();
     paintShareBars();
     renderSummary();
-    const input = ensureFilterBox();
-    if (input) {
-      const { shown, total, filtered } = applyRows(input.value);
-      setText(input.nextElementSibling, filtered ? `${shown} / ${total} 件` : '');
-    }
+    applyFilterOnly();
     if (document.documentElement.classList.contains('mfx-cal-open')) paintSpendBars();
   }
 
   // キー操作の振り分け。IME の変換中（Safari は確定の直後も keyCode 229）の Esc は変換の取り消しなので、検索語を消さない。
-  // 「/」は配列によって Shift と一緒に打つ（ドイツ語配列など）ので、Shift を見るのは ← → だけにする
-  function keyAction(e, filter, modalOpen = false) {
-    if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return null;
+  // 「/」は配列によって Shift と一緒に打つ（ドイツ語配列など）ので、Shift を見るのは ← → などだけにする
+  function keyAction(e, filter, modalOpen = false, paletteOpen = false) {
+    if (e.isComposing || e.keyCode === 229) return null;
+
+    // ⌘K / Ctrl+K でコマンドパレットを開閉（MF のモーダル表示中は競合を避ける）
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && String(e.key).toLowerCase() === 'k') {
+      return modalOpen ? null : 'palette';
+    }
+
+    if (e.altKey || e.ctrlKey || e.metaKey) return null;
+
+    // コマンドパレットが開いている間は裏の操作をすべて止め、パレット内の操作だけを扱う
+    if (paletteOpen) {
+      if (e.key === 'Escape') return 'palette-close';
+      if (e.key === 'ArrowDown') return 'palette-next';
+      if (e.key === 'ArrowUp') return 'palette-prev';
+      if (e.key === 'Enter') return 'palette-run';
+      if (e.key === 'Tab') return 'palette-trap';
+      return null;
+    }
+
     // 検索欄の中の Esc は語を消して全件に戻す（空なら欄から抜ける）
     if (e.key === 'Escape') return filter && e.target === filter ? (filter.value ? 'clear' : 'blur') : null;
     // MF のダイアログが開いている間は、裏の月を動かしたり検索欄へ移ったりしない
     if (modalOpen || isTypingTarget(e.target)) return null;
     if (e.key === '/') return filter ? 'focus' : null;
     if (e.shiftKey) return null;
+    if (e.key === '[') return 'sidebar';
+    if (e.key === 'c') return 'calendar';
+    if (e.key === 'u') return 'uncategorized';
     return e.key === 'ArrowLeft' ? 'prev' : e.key === 'ArrowRight' ? 'next' : null;
   }
 
@@ -443,8 +822,8 @@
     const tip = (plugins.tooltip ??= {});
     Object.assign(tip, {
       backgroundColor: t.surface, titleColor: t.text, bodyColor: t.text, footerColor: t.muted,
-      borderColor: t.grid, borderWidth: 1, cornerRadius: 10, padding: 10, boxPadding: 4, usePointStyle: true,
-      titleFont: { weight: '600' },
+      borderColor: t.grid, borderWidth: 1, cornerRadius: 12, padding: 12, boxPadding: 5, usePointStyle: true,
+      titleFont: { weight: '600', size: 12 }, bodyFont: { size: 12 },
     });
     tip.callbacks ??= {};
     if (typeof tip.callbacks.label !== 'function') {
@@ -509,21 +888,21 @@
         delete ds.cutout;
         Object.assign(ds, {
           backgroundColor: Array.isArray(base) ? base.map((c) => seriesColor(c, t.dark)) : seriesColor(base, t.dark),
-          borderColor: t.surface, hoverBorderColor: t.surface, borderWidth: 2, borderRadius: 4, hoverOffset: 6,
+          borderColor: t.surface, hoverBorderColor: t.surface, borderWidth: 2, borderRadius: 5, hoverOffset: 6,
         });
       } else if (type === 'line') {
         // 積み上げの面は MF の指定（fill: true）だと全層が 0 から塗られ、半透明の色が重なって濁る。下の層との間だけを塗る
         if (ds.fill && o.scales?.y?.stacked) ds.fill = di === 0 ? 'origin' : '-1';
         Object.assign(ds, {
-          borderColor: seriesColor(base, t.dark), backgroundColor: seriesColor(base, t.dark, ds.fill ? 0.28 : 0),
+          borderColor: seriesColor(base, t.dark), backgroundColor: seriesColor(base, t.dark, ds.fill ? 0.24 : 0),
           borderWidth: 2, cubicInterpolationMode: 'monotone', pointRadius: 0, pointHoverRadius: 5,
           pointHoverBorderColor: t.surface, pointHoverBorderWidth: 2, pointHoverBackgroundColor: seriesColor(base, t.dark),
         });
       } else if (type === 'bar') {
         const stacked = !!o.scales?.x?.stacked || !!o.scales?.y?.stacked;
         Object.assign(ds, {
-          backgroundColor: seriesColor(base, t.dark), maxBarThickness: 24, borderSkipped: 'start',
-          borderRadius: (ctx) => (isStackTop(ctx.chart.data.datasets, di, ctx.dataIndex, (j) => ctx.chart.isDatasetVisible(j)) ? 4 : 0),
+          backgroundColor: seriesColor(base, t.dark), maxBarThickness: 26, borderSkipped: 'start',
+          borderRadius: (ctx) => (isStackTop(ctx.chart.data.datasets, di, ctx.dataIndex, (j) => ctx.chart.isDatasetVisible(j)) ? 5 : 0),
           // 積み上げの境目に地の色で 2px の隙間を入れる（枠線を描くと色の付いた線が増えて見づらい）
           borderColor: t.surface, borderWidth: stacked ? { top: 2, right: 0, bottom: 0, left: 0 } : 0,
         });
@@ -547,11 +926,11 @@
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = t.muted;
-    ctx.font = `12px ${CHART_FONT}`;
-    ctx.fillText('合計', x, y - size * 0.75);
+    ctx.font = `500 11px ${CHART_FONT}`;
+    ctx.fillText('合計', x, y - size * 0.78);
     ctx.fillStyle = t.text;
     ctx.font = `700 ${size}px ${CHART_FONT}`;
-    ctx.fillText(formatAmount(total), x, y + size * 0.35);
+    ctx.fillText(formatAmount(total), x, y + size * 0.32);
     ctx.restore();
   }
 
@@ -677,11 +1056,13 @@
       if (bordered) el.classList.add('mfx-dk-bd');
     };
     plans.forEach(apply);
-    // 親を直したあとも暗いままの要素は、親と同じ色を自分でも指定していたもの（右上の「ログアウト」など）なので、改めて直す
+    // 親を直したあとも暗いままの要素は、親と同じ色を自分でも指定していたもの（右上の「ログアウト」など）なので、読み取りをまとめてから直す
+    const secondPlans = [];
     for (const el of sameAsParent) {
       const fg = classifyFg(parseRgb(getComputedStyle(el).color));
-      if (fg) apply({ el, fg });
+      if (fg) secondPlans.push({ el, fg });
     }
+    secondPlans.forEach(apply);
   }
 
   const ICONS = {
@@ -694,6 +1075,17 @@
     '/related_services': 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
     '/profile': 'M12 8.5a3.5 3.5 0 1 1 0 7 3.5 3.5 0 0 1 0-7zM12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1',
     theme: 'M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z',
+    sun: 'M12 4v2M12 18v2M4 12h2M18 12h2M6.3 6.3l1.4 1.4M16.3 16.3l1.4 1.4M6.3 17.7l1.4-1.4M16.3 7.7l1.4-1.4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
+    monitor: 'M3 5h18v11H3zM8 20h8M12 16v4',
+    search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4.35-4.35',
+    close: 'M18 6 6 18M6 6l12 12',
+    sidebar: 'M4 5h16v14H4zM9 5v14',
+    calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4',
+    arrowUpRight: 'M7 17 17 7M9 7h8v8',
+    arrowDownRight: 'M7 7 17 17M17 9v8H9',
+    wallet: 'M3 7a2 2 0 0 1 2-2h14v14H5a2 2 0 0 1-2-2V7zM16 12h4',
+    command: 'M7 7a2 2 0 1 1 2-2v14a2 2 0 1 1-2-2h10a2 2 0 1 1-2 2V5a2 2 0 1 1 2 2H7z',
+    spark: 'M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z',
   };
 
   function icon(path) {
@@ -706,83 +1098,471 @@
     return ICONS[key] ?? ICONS['/related_services'];
   }
 
-  // MF の上部メニュー（.global-menu）から項目を読み、左のサイドバーを組み立てる。リンク先は MF のものをそのまま使う
+  // --- サイドバー & トップバー ---
+
+  let navCommands = [];
+  let sidebarResizeTimer = 0;
+
+  function isSafeHref(href) {
+    return typeof href === 'string' && href.trim() !== '' && !/^\s*javascript:/i.test(href);
+  }
+
+  function setSidebarCollapsed(collapsed, { silent = false } = {}) {
+    document.documentElement.classList.toggle('mfx-sidebar-collapsed', collapsed);
+    if (!silent) writeStorage(SIDEBAR_KEY, collapsed ? '1' : '0');
+    const btn = document.querySelector('#mfx-sidebar-toggle');
+    if (btn) {
+      btn.setAttribute('aria-expanded', String(!collapsed));
+      btn.setAttribute('title', collapsed ? 'サイドバーを広げる ([)' : 'サイドバーを折りたたむ ([)');
+      btn.setAttribute('aria-label', collapsed ? 'サイドバーを広げる' : 'サイドバーを折りたたむ');
+    }
+    if (silent) return;
+    // サイドバー幅の transition（0.22s）完了後に Chart.js / FullCalendar の幅を再計算させる
+    clearTimeout(sidebarResizeTimer);
+    if (reducedMotion()) window.dispatchEvent(new Event('resize'));
+    else sidebarResizeTimer = setTimeout(() => window.dispatchEvent(new Event('resize')), 240);
+  }
+
+  function setThemePref(pref) {
+    themePref = pref;
+    writeStorage(THEME_KEY, pref);
+    // 色を CSS の transition で変えると、darkify が切り替え途中の色を読んで判定を誤るので、画面全体のクロスフェードにする
+    if (document.startViewTransition && !reducedMotion()) document.startViewTransition(applyTheme);
+    else applyTheme();
+  }
+
+  // MF の上部メニュー（.global-menu）から項目を読み、左のサイドバーと現在ページのタイトルを組み立てる
   function buildSidebar() {
     const items = document.querySelectorAll('.global-menu > ul > li');
     if (!items.length || document.querySelector('#mfx-sidebar')) return;
     const path = location.pathname;
+    let activeTitle = '';
+    let activeSubTitle = '';
+    navCommands = [];
 
     const nav = document.createElement('nav');
     nav.id = 'mfx-sidebar';
     nav.className = 'mfx-own';
     nav.setAttribute('aria-label', 'メインメニュー');
 
+    // ブランド + 折りたたみボタン
+    const head = document.createElement('div');
+    head.className = 'mfx-sidebar-head';
+
     const brand = document.createElement('a');
     brand.className = 'mfx-brand';
     brand.href = '/';
+    brand.title = 'Money Forward ME ホーム';
+    brand.setAttribute('aria-label', 'Money Forward ME ホーム');
     const logo = document.querySelector('h1.logo img');
     if (logo) brand.append(logo.cloneNode());
-    else brand.textContent = 'Money Forward ME';
-    nav.append(brand);
+    else {
+      const brandText = document.createElement('span');
+      brandText.className = 'mfx-brand-text';
+      brandText.textContent = 'Money Forward ME';
+      brand.append(brandText);
+    }
+
+    const mark = document.createElement('span');
+    mark.className = 'mfx-brand-mark';
+    mark.textContent = 'MF';
+    mark.setAttribute('aria-hidden', 'true');
+    brand.append(mark);
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.type = 'button';
+    collapseBtn.id = 'mfx-sidebar-toggle';
+    collapseBtn.className = 'mfx-icon-btn';
+    collapseBtn.innerHTML = icon(ICONS.sidebar);
+    collapseBtn.addEventListener('click', () => {
+      setSidebarCollapsed(!document.documentElement.classList.contains('mfx-sidebar-collapsed'));
+    });
+
+    head.append(brand, collapseBtn);
+    nav.append(head);
+
+    // クイックジャンプ（コマンドパレット）起動ボタン
+    const cmdBtn = document.createElement('button');
+    cmdBtn.type = 'button';
+    cmdBtn.id = 'mfx-cmd-trigger';
+    cmdBtn.className = 'mfx-cmd-trigger';
+    const isMac = /Mac|iPhone|iPad/i.test(navigator.platform ?? '');
+    cmdBtn.title = `クイック移動・操作 (${isMac ? '⌘K' : 'Ctrl+K'})`;
+    cmdBtn.innerHTML = `${icon(ICONS.search)}<span class="mfx-nav-label">移動・操作...</span><kbd class="mfx-kbd">${isMac ? '⌘K' : 'Ctrl+K'}</kbd>`;
+    cmdBtn.addEventListener('click', () => openPalette());
+    nav.append(cmdBtn);
 
     const list = document.createElement('ul');
     list.className = 'mfx-nav';
     for (const li of items) {
       const top = li.querySelector(':scope > a');
       const href = top?.getAttribute('href');
-      if (!href) continue;
+      if (!isSafeHref(href)) continue;
+      const topLabel = top.textContent.trim();
       const subs = [...li.querySelectorAll('.dropdown-menu a')];
       const active = top.classList.contains('active') || subs.some((a) => a.getAttribute('href') === path);
 
+      navCommands.push({ id: `nav:${href}`, title: topLabel, group: 'ページ移動', href, keywords: href });
+
       const item = document.createElement('li');
-      if (active) item.className = 'is-active';
+      if (active) {
+        item.className = 'is-active';
+        activeTitle = topLabel;
+      }
       const link = document.createElement('a');
       link.href = href;
-      link.innerHTML = icon(iconFor(href));
-      link.append(top.textContent.trim());
+      link.title = topLabel;
+      if (top.target) link.target = top.target;
+      if (top.rel) link.rel = top.rel;
+      link.innerHTML = `${icon(iconFor(href))}<span class="mfx-nav-label"></span>`;
+      link.querySelector('.mfx-nav-label').textContent = topLabel;
       // 子ページを開いているときの親項目は「今のページ」ではないので true にする（page は子のリンクに付く）
       if (active) link.setAttribute('aria-current', href === path ? 'page' : 'true');
       item.append(link);
+
+      for (const a of subs) {
+        const subHref = a.getAttribute('href');
+        const subLabel = a.textContent.trim();
+        if (isSafeHref(subHref) && subHref !== href) {
+          navCommands.push({
+            id: `nav:${subHref}`,
+            title: `${topLabel} / ${subLabel}`,
+            group: 'ページ移動',
+            href: subHref,
+            keywords: `${topLabel} ${subLabel} ${subHref}`,
+          });
+        }
+        if (subHref === path) activeSubTitle = subLabel;
+      }
 
       if (active && subs.length) {
         const sub = document.createElement('ul');
         sub.className = 'mfx-subnav';
         for (const a of subs) {
+          const subHref = a.getAttribute('href');
+          if (!isSafeHref(subHref)) continue;
           const subItem = document.createElement('li');
           const subLink = document.createElement('a');
-          subLink.href = a.getAttribute('href');
+          subLink.href = subHref;
+          if (a.target) subLink.target = a.target;
+          if (a.rel) subLink.rel = a.rel;
           subLink.textContent = a.textContent.trim();
-          if (subLink.getAttribute('href') === path) {
+          if (subHref === path) {
             subLink.className = 'is-current';
             subLink.setAttribute('aria-current', 'page');
           }
           subItem.append(subLink);
           sub.append(subItem);
         }
-        item.append(sub);
+        if (sub.childElementCount) item.append(sub);
       }
       list.append(item);
     }
     nav.append(list);
 
+    // フッター: 3択テーマセグメントコントロール + 折りたたみ時サイクルボタン
     const foot = document.createElement('div');
     foot.className = 'mfx-sidebar-foot';
-    const toggle = document.createElement('button');
-    toggle.type = 'button';
-    toggle.id = 'mfx-theme-toggle';
-    toggle.addEventListener('click', () => {
-      themePref = nextThemePref(readThemePref());
-      writeStorage(THEME_KEY, themePref);
-      // 色を CSS の transition で変えると、darkify が切り替え途中の色を読んで判定を誤るので、画面全体のクロスフェードにする
-      if (document.startViewTransition && !reducedMotion()) document.startViewTransition(applyTheme);
-      else applyTheme();
-    });
-    foot.append(toggle);
+
+    const seg = document.createElement('div');
+    seg.className = 'mfx-theme-seg';
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', '表示テーマ');
+    const themeOptions = [
+      { value: 'light', label: 'ライト', iconPath: ICONS.sun },
+      { value: 'dark', label: 'ダーク', iconPath: ICONS.theme },
+      { value: 'auto', label: '自動', iconPath: ICONS.monitor },
+    ];
+    for (const opt of themeOptions) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mfx-theme-opt';
+      b.dataset.themePref = opt.value;
+      b.title = `テーマ: ${opt.label}`;
+      b.innerHTML = `${icon(opt.iconPath)}<span>${opt.label}</span>`;
+      b.addEventListener('click', () => setThemePref(opt.value));
+      seg.append(b);
+    }
+
+    const cycleBtn = document.createElement('button');
+    cycleBtn.type = 'button';
+    cycleBtn.id = 'mfx-theme-toggle';
+    cycleBtn.className = 'mfx-theme-cycle';
+    cycleBtn.addEventListener('click', () => setThemePref(nextThemePref(readThemePref())));
+
+    foot.append(seg, cycleBtn);
     nav.append(foot);
 
     document.body.prepend(nav);
+    setSidebarCollapsed(readStorage(SIDEBAR_KEY) === '1', { silent: true });
     updateThemeToggle();
+    injectTopbarTitle(activeTitle, activeSubTitle);
   }
+
+  // 上部のユーティリティバー左側に現在地のページタイトル（パンくず）を補完する
+  function injectTopbarTitle(title, subTitle) {
+    const upper = document.querySelector('.upper-contents');
+    if (!upper || !title || upper.querySelector('#mfx-page-crumb')) return;
+    const crumb = document.createElement('div');
+    crumb.id = 'mfx-page-crumb';
+    crumb.className = 'mfx-page-crumb mfx-own';
+    if (subTitle && subTitle !== title) {
+      crumb.innerHTML = `<span class="mfx-crumb-parent"></span><span class="mfx-crumb-sep" aria-hidden="true">/</span><span class="mfx-crumb-current"></span>`;
+      crumb.querySelector('.mfx-crumb-parent').textContent = title;
+      crumb.querySelector('.mfx-crumb-current').textContent = subTitle;
+    } else {
+      const span = document.createElement('span');
+      span.className = 'mfx-crumb-current';
+      span.textContent = title;
+      crumb.append(span);
+    }
+    upper.prepend(crumb);
+  }
+
+  // --- コマンドパレット（⌘K / Ctrl+K） ---
+
+  let paletteOpen = false;
+  let paletteIndex = 0;
+  let paletteItems = [];
+  let palettePrevFocus = null;
+
+  function buildPaletteCommands() {
+    const actions = [
+      { id: 'act:theme-light', title: 'テーマをライトにする', group: '操作', keywords: 'theme light 明るい 白', action: () => setThemePref('light') },
+      { id: 'act:theme-dark', title: 'テーマをダークにする', group: '操作', keywords: 'theme dark 暗い 黒', action: () => setThemePref('dark') },
+      { id: 'act:theme-auto', title: 'テーマを自動（OS 設定）にする', group: '操作', keywords: 'theme auto system', action: () => setThemePref('auto') },
+    ];
+
+    if (document.querySelector('#mfx-sidebar')) {
+      actions.push({
+        id: 'act:sidebar',
+        title: document.documentElement.classList.contains('mfx-sidebar-collapsed') ? 'サイドバーを広げる' : 'サイドバーを折りたたむ',
+        group: '操作',
+        keywords: 'sidebar menu 幅 [',
+        shortcut: '[',
+        action: () => setSidebarCollapsed(!document.documentElement.classList.contains('mfx-sidebar-collapsed')),
+      });
+    }
+
+    if (document.querySelector('#cf-detail-table')) {
+      actions.unshift(
+        {
+          id: 'act:uncat',
+          title: cfState.kind === 'uncategorized' ? '未分類の絞り込みを解除' : '未分類の明細だけを表示',
+          group: '入出金',
+          keywords: '未分類 filter category u',
+          shortcut: 'u',
+          action: () => toggleUncategorizedFilter(),
+        },
+        {
+          id: 'act:cal',
+          title: document.documentElement.classList.contains('mfx-cal-open') ? 'カレンダーを隠す' : 'カレンダーを表示',
+          group: '入出金',
+          keywords: 'calendar カレンダー c',
+          shortcut: 'c',
+          action: () => setCalendarOpen(!document.documentElement.classList.contains('mfx-cal-open')),
+        },
+      );
+      if (hasActiveCfFilters()) {
+        actions.unshift({
+          id: 'act:reset',
+          title: '絞り込み条件をすべてクリア',
+          group: '入出金',
+          keywords: 'reset clear 絞り込み 解除',
+          action: () => resetCfFilters(),
+        });
+      }
+    }
+
+    if (document.querySelector('.fc-button-prev, #b_range')) {
+      actions.push(
+        { id: 'act:prev-month', title: '前月へ移動', group: '期間', keywords: 'prev month 前月 ←', shortcut: '←', action: () => clickMonthButton(-1) },
+        { id: 'act:next-month', title: '次月へ移動', group: '期間', keywords: 'next month 次月 →', shortcut: '→', action: () => clickMonthButton(1) },
+      );
+    }
+
+    return [...navCommands, ...actions];
+  }
+
+  function ensurePalette() {
+    let backdrop = document.querySelector('#mfx-palette-backdrop');
+    if (backdrop) return backdrop;
+
+    backdrop = document.createElement('div');
+    backdrop.id = 'mfx-palette-backdrop';
+    backdrop.className = 'mfx-palette-backdrop mfx-own';
+    backdrop.hidden = true;
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) closePalette();
+    });
+
+    const dialog = document.createElement('div');
+    dialog.id = 'mfx-palette';
+    dialog.className = 'mfx-palette';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', 'クイック移動と操作');
+
+    const head = document.createElement('div');
+    head.className = 'mfx-palette-head';
+    head.innerHTML = `<span class="mfx-palette-icon" aria-hidden="true">${icon(ICONS.search)}</span>`;
+
+    const input = document.createElement('input');
+    input.id = 'mfx-palette-input';
+    input.type = 'search';
+    input.placeholder = 'ページ名や操作を検索...（例: 入出金、予算、ダーク、未分類）';
+    input.setAttribute('aria-label', 'コマンドを検索');
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-expanded', 'true');
+    input.setAttribute('aria-controls', 'mfx-palette-list');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.addEventListener('input', () => {
+      paletteIndex = 0;
+      renderPaletteList();
+    });
+
+    const escHint = document.createElement('kbd');
+    escHint.className = 'mfx-kbd';
+    escHint.textContent = 'Esc';
+
+    head.append(input, escHint);
+
+    const list = document.createElement('div');
+    list.id = 'mfx-palette-list';
+    list.className = 'mfx-palette-list';
+    list.setAttribute('role', 'listbox');
+
+    const foot = document.createElement('div');
+    foot.className = 'mfx-palette-foot';
+    foot.innerHTML =
+      '<span><kbd class="mfx-kbd">↑</kbd><kbd class="mfx-kbd">↓</kbd> 選択</span>'
+      + '<span><kbd class="mfx-kbd">↵</kbd> 実行</span>'
+      + '<span><kbd class="mfx-kbd">/</kbd> 明細検索</span>'
+      + '<span><kbd class="mfx-kbd">←</kbd><kbd class="mfx-kbd">→</kbd> 月移動</span>';
+
+    dialog.append(head, list, foot);
+    backdrop.append(dialog);
+    document.body.append(backdrop);
+    return backdrop;
+  }
+
+  function renderPaletteList() {
+    const list = document.querySelector('#mfx-palette-list');
+    const input = document.querySelector('#mfx-palette-input');
+    if (!list) return;
+
+    const query = input?.value ?? '';
+    const searching = normalize(query).trim() !== '';
+    paletteItems = filterCommands(buildPaletteCommands(), query);
+    if (paletteIndex >= paletteItems.length) paletteIndex = Math.max(0, paletteItems.length - 1);
+
+    if (!paletteItems.length) {
+      list.innerHTML = '<div class="mfx-palette-empty">一致する項目がありません</div>';
+      input?.removeAttribute('aria-activedescendant');
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    let lastGroup = '';
+    paletteItems.forEach((cmd, idx) => {
+      // 検索中はスコア順になるため見出しの重複分断を避け、項目右側にグループ名を表示する
+      if (!searching && cmd.group && cmd.group !== lastGroup) {
+        lastGroup = cmd.group;
+        const g = document.createElement('div');
+        g.className = 'mfx-palette-group';
+        g.setAttribute('role', 'presentation');
+        g.textContent = cmd.group;
+        frag.append(g);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = `mfx-palette-opt-${idx}`;
+      btn.tabIndex = -1;
+      btn.className = `mfx-palette-item${idx === paletteIndex ? ' is-selected' : ''}`;
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(idx === paletteIndex));
+      btn.dataset.index = String(idx);
+      const ic = cmd.href ? icon(iconFor(cmd.href)) : icon(ICONS.spark);
+      btn.innerHTML = `<span class="mfx-palette-item-ic" aria-hidden="true">${ic}</span><span class="mfx-palette-item-title"></span>`;
+      btn.querySelector('.mfx-palette-item-title').textContent = cmd.title;
+      if (searching && cmd.group) {
+        const tag = document.createElement('span');
+        tag.className = 'mfx-palette-item-group';
+        tag.textContent = cmd.group;
+        btn.append(tag);
+      }
+      if (cmd.shortcut) {
+        const kbd = document.createElement('kbd');
+        kbd.className = 'mfx-kbd';
+        kbd.textContent = cmd.shortcut;
+        btn.append(kbd);
+      }
+      btn.addEventListener('mouseenter', () => {
+        if (paletteIndex !== idx) {
+          paletteIndex = idx;
+          syncPaletteSelection();
+        }
+      });
+      btn.addEventListener('click', () => runPaletteItem(idx));
+      frag.append(btn);
+    });
+    list.replaceChildren(frag);
+    syncPaletteSelection();
+  }
+
+  function syncPaletteSelection() {
+    const list = document.querySelector('#mfx-palette-list');
+    const input = document.querySelector('#mfx-palette-input');
+    if (!list) return;
+    let activeId = '';
+    list.querySelectorAll('.mfx-palette-item').forEach((el) => {
+      const selected = Number(el.dataset.index) === paletteIndex;
+      el.classList.toggle('is-selected', selected);
+      el.setAttribute('aria-selected', String(selected));
+      if (selected) {
+        activeId = el.id;
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    if (input) {
+      if (activeId) input.setAttribute('aria-activedescendant', activeId);
+      else input.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function openPalette() {
+    const backdrop = ensurePalette();
+    palettePrevFocus = document.activeElement;
+    paletteOpen = true;
+    paletteIndex = 0;
+    backdrop.hidden = false;
+    const input = backdrop.querySelector('#mfx-palette-input');
+    if (input) {
+      input.value = '';
+      renderPaletteList();
+      input.focus();
+    }
+  }
+
+  function closePalette() {
+    const backdrop = document.querySelector('#mfx-palette-backdrop');
+    paletteOpen = false;
+    if (backdrop) backdrop.hidden = true;
+    if (palettePrevFocus && typeof palettePrevFocus.focus === 'function' && palettePrevFocus.isConnected) {
+      palettePrevFocus.focus();
+    }
+    palettePrevFocus = null;
+  }
+
+  function runPaletteItem(idx = paletteIndex) {
+    const item = paletteItems[idx];
+    if (!item) return;
+    closePalette();
+    if (item.href) location.href = item.href;
+    else if (typeof item.action === 'function') item.action();
+  }
+
+  // --- テーマ管理 ---
 
   let darkQuery; // main() で設定する。テストで読み込むときは window がない
   // localStorage が使えない環境でも、ボタンで選んだ値をこのページを開いている間は保つ
@@ -794,11 +1574,20 @@
   }
 
   function updateThemeToggle() {
+    const pref = readThemePref();
+    const label = THEME_LABELS[pref];
     const toggle = document.querySelector('#mfx-theme-toggle');
-    if (!toggle) return;
-    const label = THEME_LABELS[readThemePref()];
-    // 読み上げの名前は見えている文字と同じにする（aria-label で別の名前を付けると音声操作で呼べない）
-    toggle.innerHTML = `${icon(ICONS.theme)}<span>テーマ: ${label}</span>`;
+    if (toggle) {
+      const iconPath = pref === 'light' ? ICONS.sun : pref === 'dark' ? ICONS.theme : ICONS.monitor;
+      // 読み上げの名前は見えている文字と同じにする（aria-label で別の名前を付けると音声操作で呼べない）
+      toggle.innerHTML = `${icon(iconPath)}<span class="mfx-nav-label">テーマ: ${label}</span>`;
+      toggle.title = `テーマ: ${label}（クリックで切替）`;
+    }
+    document.querySelectorAll('.mfx-theme-opt').forEach((btn) => {
+      const active = btn.dataset.themePref === pref;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
   }
 
   function applyTheme() {
@@ -811,111 +1600,266 @@
 
   const STYLE = `
     :root {
-      --mfx-sidebar-w: 232px;
-      --mfx-bg: #f4f5f7;
-      --mfx-surface: #fff;
-      --mfx-surface-2: #f8f9fb;
-      --mfx-hover: #f1f3f6;
-      --mfx-border: #e6e8ec;
-      --mfx-text: #1f2328;
+      --mfx-sidebar-w: 248px;
+      --mfx-bg: #f5f6f9;
+      --mfx-surface: #ffffff;
+      --mfx-surface-2: #f8f9fc;
+      --mfx-hover: #eff2f7;
+      --mfx-border: rgba(15, 23, 42, .09);
+      --mfx-border-strong: rgba(15, 23, 42, .16);
+      --mfx-text: #111827;
       /* muted は hover 背景の上でも 4.5:1 を保つ濃さ。accent は白文字・淡い背景の上の文字には明るすぎるので、文字用に accent-text を分ける */
-      --mfx-muted: #656c79;
+      --mfx-muted: #5b6474;
       --mfx-accent: #f26b1d;
-      --mfx-accent-soft: #fff1e8;
+      --mfx-accent-soft: #fff2e8;
       --mfx-accent-text: #c2410c;
-      --mfx-on-accent: #fff;
+      --mfx-on-accent: #ffffff;
       --mfx-plus: #1d4ed8;
-      --mfx-minus: #dc2626;
-      --mfx-warn-bg: #fff7e6;
-      --mfx-warn: #f59e0b;
-      --mfx-radius: 14px;
-      --mfx-shadow: 0 1px 2px rgba(16,24,40,.04), 0 4px 16px rgba(16,24,40,.06);
+      --mfx-plus-soft: rgba(29, 78, 216, .10);
+      --mfx-minus: #b91c1c;
+      --mfx-minus-soft: rgba(185, 28, 28, .10);
+      --mfx-good: #166534;
+      --mfx-good-soft: rgba(22, 163, 74, .12);
+      --mfx-warn-bg: #fff8eb;
+      --mfx-warn: #d97706;
+      --mfx-warn-text: #92400e;
+      --mfx-warn-badge-bg: #b45309;
+      --mfx-warn-badge-fg: #ffffff;
+      --mfx-radius: 16px;
+      --mfx-radius-sm: 10px;
+      --mfx-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px -6px rgba(15, 23, 42, .07);
+      --mfx-shadow-lg: 0 20px 50px -12px rgba(15, 23, 42, .22), 0 4px 12px rgba(15, 23, 42, .08);
+      --mfx-ring: 0 0 0 3px rgba(242, 107, 29, .24);
+    }
+    html.mfx-sidebar-collapsed {
+      --mfx-sidebar-w: 68px;
     }
     html[data-mfx-theme="dark"] {
       color-scheme: dark;
-      --mfx-bg: #0e1015;
-      --mfx-surface: #161920;
-      --mfx-surface-2: #1c2028;
-      --mfx-hover: #222733;
-      --mfx-border: #2a303c;
-      --mfx-text: #e6e8ec;
-      --mfx-muted: #9aa3b2;
+      --mfx-bg: #0b0d12;
+      --mfx-surface: #131720;
+      --mfx-surface-2: #191f2c;
+      --mfx-hover: #212838;
+      --mfx-border: rgba(255, 255, 255, .09);
+      --mfx-border-strong: rgba(255, 255, 255, .16);
+      --mfx-text: #edf0f5;
+      --mfx-muted: #9aa4b6;
       --mfx-accent: #ff8a3d;
-      --mfx-accent-soft: rgba(255,138,61,.14);
-      --mfx-accent-text: #ff8a3d;
+      --mfx-accent-soft: rgba(255, 138, 61, .14);
+      --mfx-accent-text: #ff9a57;
       --mfx-plus: #60a5fa;
-      --mfx-minus: #f87171;
-      --mfx-warn-bg: rgba(245,158,11,.14);
-      --mfx-shadow: 0 1px 2px rgba(0,0,0,.4), 0 6px 20px rgba(0,0,0,.35);
+      --mfx-plus-soft: rgba(96, 165, 250, .14);
+      --mfx-minus: #fb7185;
+      --mfx-minus-soft: rgba(251, 113, 133, .14);
+      --mfx-good: #4ade80;
+      --mfx-good-soft: rgba(74, 222, 128, .14);
+      --mfx-warn-bg: rgba(245, 158, 11, .13);
+      --mfx-warn: #f59e0b;
+      --mfx-warn-text: #fbbf24;
+      --mfx-warn-badge-bg: #f59e0b;
+      --mfx-warn-badge-fg: #0b0d12;
+      --mfx-shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 10px 28px -6px rgba(0, 0, 0, .45);
+      --mfx-shadow-lg: 0 24px 60px -12px rgba(0, 0, 0, .75), 0 0 0 1px rgba(255, 255, 255, .08);
+      --mfx-ring: 0 0 0 3px rgba(255, 138, 61, .28);
     }
+
     body, input, select, textarea, button, .btn {
       font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", Meiryo, sans-serif !important;
     }
     html, body { background: var(--mfx-bg) !important; }
-    body { color: var(--mfx-text); -webkit-font-smoothing: antialiased; }
+    body { color: var(--mfx-text); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
     #wrap, footer, footer * { background-color: transparent !important; }
     a { color: var(--mfx-plus); }
+    * { scrollbar-width: thin; scrollbar-color: var(--mfx-border-strong) transparent; }
 
     /* サイドバー。上部メニューとロゴは隠し、右上の操作（グループ選択・お知らせ・ログアウト）だけを上に残す */
-    body:has(.global-menu) #wrap, body:has(.global-menu) > footer { margin-left: var(--mfx-sidebar-w) !important; }
+    body:has(.global-menu) #wrap, body:has(.global-menu) > footer {
+      margin-left: var(--mfx-sidebar-w) !important;
+    }
     .global-menu, #functions-menu-container, #header h1.logo { display: none !important; }
-    #header-container { background: transparent !important; border: 0 !important; box-shadow: none !important; }
-    .upper-contents { display: flex; justify-content: flex-end; align-items: center; min-height: 52px; }
+    #header-container {
+      background: transparent !important; border: 0 !important; box-shadow: none !important;
+      margin-bottom: 4px !important;
+    }
+    .upper-contents {
+      display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 12px 16px;
+      min-height: 56px; padding: 8px 0 4px;
+    }
+    .upper-contents::before, .upper-contents::after, .nav-tabs::before, .nav-tabs::after { display: none !important; }
+    .mfx-page-crumb {
+      margin-right: auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+      display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700;
+      letter-spacing: -.01em; color: var(--mfx-text); white-space: nowrap;
+    }
+    .mfx-crumb-parent { color: var(--mfx-muted); font-weight: 500; font-size: 13px; }
+    .mfx-crumb-sep { color: var(--mfx-muted); opacity: .5; font-size: 13px; }
+
     #mfx-sidebar {
       position: fixed; inset: 0 auto 0 0; width: var(--mfx-sidebar-w); z-index: 1030;
-      display: flex; flex-direction: column; box-sizing: border-box; padding: 18px 12px; overflow-y: auto;
+      display: flex; flex-direction: column; box-sizing: border-box; padding: 14px 12px; overflow-y: auto; overflow-x: hidden;
       background: var(--mfx-surface); border-right: 1px solid var(--mfx-border);
     }
-    .mfx-brand { display: block; padding: 2px 10px 18px; }
-    .mfx-brand img { width: 160px; height: auto; display: block; }
+    .mfx-sidebar-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 2px 4px 14px; min-height: 36px;
+    }
+    .mfx-brand {
+      display: flex; align-items: center; min-width: 0; text-decoration: none !important;
+      padding-left: 6px;
+    }
+    .mfx-brand img { width: 150px; height: auto; display: block; }
     html[data-mfx-theme="dark"] .mfx-brand img { filter: brightness(0) invert(.92); }
+    .mfx-brand-mark {
+      display: none; width: 32px; height: 32px; border-radius: 10px; align-items: center; justify-content: center;
+      background: linear-gradient(135deg, #c2410c, #ea580c); color: #fff; font-size: 12px; font-weight: 800; letter-spacing: -.03em;
+    }
+    .mfx-icon-btn {
+      display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px;
+      border: 0; border-radius: 8px; background: transparent; color: var(--mfx-muted); cursor: pointer; flex: none; padding: 0;
+    }
+    .mfx-icon-btn:hover { background: var(--mfx-hover); color: var(--mfx-text); }
+    .mfx-icon-btn svg { width: 16px; height: 16px; }
+
+    /* クイック検索トリガー */
+    .mfx-cmd-trigger {
+      display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 10px; margin-bottom: 12px;
+      border: 1px solid var(--mfx-border); border-radius: 10px; background: var(--mfx-surface-2);
+      color: var(--mfx-muted); font-size: 13px; cursor: pointer; text-align: left; box-sizing: border-box;
+    }
+    .mfx-cmd-trigger:hover { background: var(--mfx-hover); border-color: var(--mfx-border-strong); color: var(--mfx-text); }
+    .mfx-cmd-trigger svg { width: 15px; height: 15px; flex: none; }
+    .mfx-cmd-trigger .mfx-nav-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mfx-kbd {
+      display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px;
+      border: 1px solid var(--mfx-border-strong); border-radius: 6px; background: var(--mfx-surface);
+      color: var(--mfx-muted); font-family: inherit; font-size: 11px; font-weight: 600; line-height: 1; box-sizing: border-box;
+    }
+
     .mfx-nav, .mfx-subnav { list-style: none; margin: 0; padding: 0; }
-    .mfx-nav { display: flex; flex-direction: column; gap: 2px; }
+    .mfx-nav { display: flex; flex-direction: column; gap: 3px; }
     .mfx-nav a {
-      display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 9px;
-      color: var(--mfx-text) !important; text-decoration: none !important; font-size: 14px; line-height: 1.3;
+      position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px;
+      color: var(--mfx-text) !important; text-decoration: none !important; font-size: 13.5px; font-weight: 500; line-height: 1.3;
+      white-space: nowrap; overflow: hidden;
     }
     .mfx-nav a:hover { background: var(--mfx-hover); }
-    .mfx-nav svg { width: 18px; height: 18px; flex: none; }
+    .mfx-nav svg { width: 18px; height: 18px; flex: none; color: var(--mfx-muted); }
+    .mfx-nav a:hover svg { color: var(--mfx-text); }
     .mfx-nav .is-active > a { background: var(--mfx-accent-soft); color: var(--mfx-accent-text) !important; font-weight: 600; }
-    .mfx-subnav { margin: 4px 0 8px; padding-left: 28px; }
-    .mfx-subnav a { padding: 6px 10px; font-size: 13px; color: var(--mfx-muted) !important; }
-    .mfx-subnav a.is-current { color: var(--mfx-text) !important; font-weight: 600; background: var(--mfx-hover); }
-    .mfx-sidebar-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--mfx-border); }
-    #mfx-theme-toggle {
-      display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: 9px;
-      background: transparent; color: var(--mfx-muted); font-size: 13px; cursor: pointer; text-align: left;
+    .mfx-nav .is-active > a svg { color: var(--mfx-accent); }
+    .mfx-nav .is-active > a::before {
+      content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 0 3px 3px 0;
+      background: var(--mfx-accent);
     }
-    #mfx-theme-toggle:hover { background: var(--mfx-hover); color: var(--mfx-text); }
-    #mfx-theme-toggle svg { width: 18px; height: 18px; flex: none; }
+    .mfx-subnav { margin: 4px 0 8px 18px; padding-left: 12px; border-left: 1px solid var(--mfx-border); display: flex; flex-direction: column; gap: 2px; }
+    .mfx-subnav a { padding: 6px 10px; font-size: 12.5px; color: var(--mfx-muted) !important; border-radius: 8px; }
+    .mfx-subnav a.is-current { color: var(--mfx-text) !important; font-weight: 600; background: var(--mfx-hover); }
+
+    .mfx-sidebar-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--mfx-border); }
+    .mfx-theme-seg {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px;
+      border-radius: 10px; background: var(--mfx-surface-2); border: 1px solid var(--mfx-border);
+    }
+    .mfx-theme-opt {
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 30px; padding: 0 4px;
+      border: 0; border-radius: 7px; background: transparent; color: var(--mfx-muted); font-size: 11.5px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+    }
+    .mfx-theme-opt svg { width: 13px; height: 13px; flex: none; }
+    .mfx-theme-opt:hover { color: var(--mfx-text); }
+    .mfx-theme-opt.is-active {
+      background: var(--mfx-surface); color: var(--mfx-text); font-weight: 600;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, .08), 0 0 0 1px var(--mfx-border);
+    }
+    .mfx-theme-cycle {
+      display: none; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 38px;
+      border: 0; border-radius: 10px; background: transparent; color: var(--mfx-muted); font-size: 13px; cursor: pointer;
+    }
+    .mfx-theme-cycle:hover { background: var(--mfx-hover); color: var(--mfx-text); }
+    .mfx-theme-cycle svg { width: 18px; height: 18px; flex: none; }
+
+    /* サイドバー折りたたみ状態（ラベルはアクセシブル名を保つため display: none ではなく視覚非表示にする） */
+    html.mfx-sidebar-collapsed #mfx-sidebar { padding: 14px 10px; }
+    html.mfx-sidebar-collapsed .mfx-sidebar-head { flex-direction: column; gap: 10px; padding: 2px 0 12px; }
+    html.mfx-sidebar-collapsed .mfx-brand { padding: 0; }
+    html.mfx-sidebar-collapsed .mfx-brand img,
+    html.mfx-sidebar-collapsed .mfx-brand-text { display: none; }
+    html.mfx-sidebar-collapsed .mfx-brand-mark { display: inline-flex; }
+    html.mfx-sidebar-collapsed .mfx-nav-label {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+      clip-path: inset(50%); white-space: nowrap; border: 0;
+    }
+    html.mfx-sidebar-collapsed .mfx-cmd-trigger .mfx-kbd,
+    html.mfx-sidebar-collapsed .mfx-subnav,
+    html.mfx-sidebar-collapsed .mfx-theme-seg { display: none; }
+    html.mfx-sidebar-collapsed .mfx-cmd-trigger { justify-content: center; padding: 0; }
+    html.mfx-sidebar-collapsed .mfx-nav a { justify-content: center; padding: 10px; }
+    html.mfx-sidebar-collapsed .mfx-theme-cycle { display: flex; }
 
     /* 本文の幅を 1200px 固定から、サイドバーを除いた幅いっぱいに広げる */
     .container-large, .header-inner-container {
-      width: auto !important; max-width: 1360px; margin-left: auto !important; margin-right: auto !important;
-      padding-left: 24px; padding-right: 24px; box-sizing: border-box;
+      width: auto !important; max-width: 1420px; margin-left: auto !important; margin-right: auto !important;
+      padding-left: 28px; padding-right: 28px; box-sizing: border-box;
     }
     #main-container, .mf-col-custom-wrapper { width: auto !important; }
 
-    /* 本文をカードにのせる */
+    /* 本文をモダンなサーフェスカードにのせる */
     .container-large #main-container {
-      background: var(--mfx-surface); border-radius: var(--mfx-radius); box-shadow: var(--mfx-shadow);
-      padding: 24px; margin-top: 4px !important; margin-bottom: 32px; box-sizing: border-box;
+      background: var(--mfx-surface); border: 1px solid var(--mfx-border); border-radius: var(--mfx-radius);
+      box-shadow: var(--mfx-shadow); padding: 26px 28px; margin-top: 4px !important; margin-bottom: 36px; box-sizing: border-box;
     }
     .heading-normal {
-      border: 0 !important; border-left: 4px solid var(--mfx-accent) !important;
-      padding: 2px 0 2px 10px !important; font-weight: 700; background: none !important; color: var(--mfx-text) !important;
+      border: 0 !important; border-left: 4px solid var(--mfx-accent) !important; border-radius: 2px;
+      padding: 2px 0 2px 12px !important; font-weight: 700 !important; letter-spacing: -.01em;
+      background: none !important; color: var(--mfx-text) !important;
     }
     .plus-color { color: var(--mfx-plus) !important; }
     .minus-color { color: var(--mfx-minus) !important; }
 
+    /* タブ・ナビピルをモダンなスタイルに刷新 */
+    .nav-tabs {
+      border-bottom: 1px solid var(--mfx-border) !important; display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 18px !important;
+    }
+    .nav-tabs > li { float: none !important; margin-bottom: -1px !important; }
+    .nav-tabs > li > a {
+      border: 0 !important; border-bottom: 2px solid transparent !important; border-radius: 8px 8px 0 0 !important;
+      padding: 9px 14px !important; color: var(--mfx-muted) !important; font-weight: 500; background: transparent !important;
+    }
+    .nav-tabs > li > a:hover { color: var(--mfx-text) !important; background: var(--mfx-hover) !important; }
+    .nav-tabs > .active > a, .nav-tabs > .active > a:hover {
+      color: var(--mfx-accent-text) !important; font-weight: 600; border-bottom-color: var(--mfx-accent) !important; background: transparent !important;
+    }
+    .nav-pills > li > a { border-radius: 999px !important; color: var(--mfx-muted) !important; padding: 6px 14px !important; font-weight: 500; }
+    .nav-pills > li > a:hover { background: var(--mfx-hover) !important; color: var(--mfx-text) !important; }
+    .nav-pills > .active > a, .nav-pills > .active > a:hover {
+      background: var(--mfx-accent-soft) !important; color: var(--mfx-accent-text) !important; font-weight: 600;
+    }
+
     /* 表 */
     /* overflow: hidden で角を丸めると、セル内のカテゴリ選択メニューが切れて見出し行の固定も効かなくなるので、角のセルを丸める */
-    .table { border-collapse: separate !important; border-spacing: 0; border: 1px solid var(--mfx-border) !important; border-radius: 10px; }
-    .table thead tr:first-child th:first-child { border-top-left-radius: 10px; }
-    .table thead tr:first-child th:last-child { border-top-right-radius: 10px; }
-    .table th { background: var(--mfx-surface-2) !important; color: var(--mfx-muted) !important; font-weight: 600; border: 0 !important; border-bottom: 1px solid var(--mfx-border) !important; }
-    .table td { border: 0 !important; border-top: 1px solid var(--mfx-border) !important; padding-top: 10px !important; padding-bottom: 10px !important; vertical-align: middle !important; }
-    .table tbody tr:first-child td { border-top: 0 !important; }
+    .table {
+      border-collapse: separate !important; border-spacing: 0;
+      border: 1px solid var(--mfx-border) !important; border-radius: 12px; background: var(--mfx-surface);
+    }
+    .table thead tr:first-child th:first-child { border-top-left-radius: 12px; }
+    .table thead tr:first-child th:last-child { border-top-right-radius: 12px; }
+    .table tbody tr:last-child td:first-child { border-bottom-left-radius: 12px; }
+    .table tbody tr:last-child td:last-child { border-bottom-right-radius: 12px; }
+    .table thead th {
+      background: var(--mfx-surface-2) !important; color: var(--mfx-muted) !important;
+      font-weight: 600; font-size: 12px; letter-spacing: .01em;
+      border: 0 !important; border-bottom: 1px solid var(--mfx-border) !important;
+    }
+    .table tbody th {
+      background: var(--mfx-surface-2) !important; color: var(--mfx-text) !important;
+      font-weight: 600; border: 0 !important; border-top: 1px solid var(--mfx-border) !important;
+      vertical-align: middle !important;
+    }
+    .table td {
+      border: 0 !important; border-top: 1px solid var(--mfx-border) !important;
+      padding-top: 10px !important; padding-bottom: 10px !important; vertical-align: middle !important;
+    }
+    .table tbody tr:first-child td, .table tbody tr:first-child th { border-top: 0 !important; }
     .table-hover tbody tr:hover td { background: var(--mfx-hover) !important; }
     .table td.amount, .table td.number { font-variant-numeric: tabular-nums; }
 
@@ -923,77 +1867,277 @@
     .btn {
       background-image: none !important; text-shadow: none !important; box-shadow: none !important;
       background-color: var(--mfx-surface) !important; color: var(--mfx-text) !important;
-      border: 1px solid var(--mfx-border) !important; border-radius: 8px !important;
+      border: 1px solid var(--mfx-border-strong) !important; border-radius: 9px !important;
+      font-weight: 500;
     }
-    .btn:hover { border-color: var(--mfx-muted) !important; }
+    .btn:hover { background-color: var(--mfx-hover) !important; border-color: var(--mfx-muted) !important; }
     /* 上の背景色の上書きで、ボタングループの選択中（.active）の見分けが消えるので付け直す */
-    .btn.active { background-color: var(--mfx-accent-soft) !important; border-color: var(--mfx-accent) !important; color: var(--mfx-accent-text) !important; }
+    .btn.active { background-color: var(--mfx-accent-soft) !important; border-color: var(--mfx-accent) !important; color: var(--mfx-accent-text) !important; font-weight: 600; }
     /* .btn:hover の灰色の枠に負けないよう、.btn と重ねて詳細度を上げる */
-    .btn.btn-warning, .btn.btn-primary { background-color: var(--mfx-accent) !important; border-color: var(--mfx-accent) !important; color: var(--mfx-on-accent) !important; }
-    .btn.btn-success { background-color: #16a34a !important; border-color: #16a34a !important; color: #fff !important; }
-    .btn.btn-danger { background-color: #dc2626 !important; border-color: #dc2626 !important; color: #fff !important; }
-    .btn-warning:hover, .btn-primary:hover, .btn-success:hover, .btn-danger:hover { filter: brightness(.95); }
+    .btn.btn-warning, .btn.btn-primary {
+      background-color: var(--mfx-accent) !important; border-color: var(--mfx-accent) !important; color: var(--mfx-on-accent) !important;
+    }
+    .btn.btn-success { background-color: #15803d !important; border-color: #15803d !important; color: #fff !important; }
+    .btn.btn-danger { background-color: #b91c1c !important; border-color: #b91c1c !important; color: #fff !important; }
+    .btn-warning:hover, .btn-primary:hover, .btn-success:hover, .btn-danger:hover { filter: brightness(.94); }
     /* ダークではオレンジのベタ塗りが浮くので、薄いオレンジの地にオレンジの文字と枠で控えめにする */
     html[data-mfx-theme="dark"] .btn.btn-warning, html[data-mfx-theme="dark"] .btn.btn-primary {
-      background-color: var(--mfx-accent-soft) !important; border-color: rgba(255,138,61,.45) !important; color: var(--mfx-accent-text) !important;
+      background-color: var(--mfx-accent-soft) !important; border-color: rgba(255, 138, 61, .45) !important; color: var(--mfx-accent-text) !important;
     }
-    html[data-mfx-theme="dark"] .btn.btn-warning:hover, html[data-mfx-theme="dark"] .btn.btn-primary:hover { background-color: rgba(255,138,61,.18) !important; filter: none; }
+    html[data-mfx-theme="dark"] .btn.btn-warning:hover, html[data-mfx-theme="dark"] .btn.btn-primary:hover {
+      background-color: rgba(255, 138, 61, .2) !important; filter: none;
+    }
     /* 「集計期間を変更」「手入力」: 古いメモ帳の画像を隠し、MF がインラインで指定した幅と余白を上書きして高さをそろえる */
     .cf-new-btn img { display: none !important; }
     .cf-new-btn {
-      box-sizing: border-box !important; height: 34px !important; width: auto !important; padding: 0 16px !important; line-height: 1 !important;
-      display: inline-flex !important; align-items: center; justify-content: center; vertical-align: middle;
+      box-sizing: border-box !important; height: 36px !important; width: auto !important; padding: 0 16px !important; line-height: 1 !important;
+      display: inline-flex !important; align-items: center; justify-content: center; vertical-align: middle; font-weight: 600 !important;
     }
     input[type="text"], input[type="search"], input[type="number"], input[type="password"], select, textarea {
-      border-radius: 8px !important; border: 1px solid var(--mfx-border) !important; box-shadow: none !important;
+      border-radius: 9px !important; border: 1px solid var(--mfx-border-strong) !important; box-shadow: none !important;
       background-color: var(--mfx-surface) !important; color: var(--mfx-text) !important;
     }
     input:disabled, select:disabled, textarea:disabled { background-color: var(--mfx-surface-2) !important; color: var(--mfx-muted) !important; }
-    input:focus, select:focus, textarea:focus, .btn:focus-visible, .mfx-own button:focus-visible, .mfx-own a:focus-visible {
-      outline: 2px solid var(--mfx-accent) !important; outline-offset: 1px;
+    input:not([type="checkbox"]):not([type="radio"]):focus, select:focus, textarea:focus,
+    input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible,
+    .btn:focus-visible, .mfx-own button:focus-visible, .mfx-own a:focus-visible {
+      outline: 2px solid transparent !important; box-shadow: var(--mfx-ring) !important; border-color: var(--mfx-accent) !important;
     }
-    .dropdown-menu { border-radius: 10px !important; border: 1px solid var(--mfx-border) !important; box-shadow: var(--mfx-shadow) !important; background: var(--mfx-surface) !important; }
-    .dropdown-menu a { color: var(--mfx-text) !important; }
+    #mfx-filter::-webkit-search-cancel-button, #mfx-palette-input::-webkit-search-cancel-button {
+      -webkit-appearance: none; appearance: none;
+    }
+    .dropdown-menu {
+      border-radius: 12px !important; border: 1px solid var(--mfx-border-strong) !important;
+      box-shadow: var(--mfx-shadow-lg) !important; background: var(--mfx-surface) !important; padding: 6px !important;
+    }
+    .dropdown-menu a { color: var(--mfx-text) !important; border-radius: 7px !important; }
     /* Bootstrap はサブメニューを開いている親項目・選択中の項目を青地に白文字にするので、上の文字色のままだと読みにくい */
     .dropdown-menu a:hover, .dropdown-menu a:focus, .dropdown-submenu:hover > a { background: var(--mfx-hover) !important; background-image: none !important; }
     .dropdown-menu .active > a { background: var(--mfx-accent-soft) !important; color: var(--mfx-accent-text) !important; }
     .dropdown-menu .disabled > a { color: var(--mfx-muted) !important; }
 
+    /* モーダル・アラート・プログレスバーのモダン化（モーダル内のドロップダウンや Datepicker を切らないよう overflow: hidden は付けない） */
+    .modal {
+      border-radius: 16px !important; border: 1px solid var(--mfx-border-strong) !important;
+      box-shadow: var(--mfx-shadow-lg) !important; background: var(--mfx-surface) !important;
+    }
+    .modal-header { border-bottom: 1px solid var(--mfx-border) !important; border-radius: 16px 16px 0 0; padding: 16px 20px !important; }
+    .modal-body { padding: 20px !important; }
+    .modal-footer {
+      background: var(--mfx-surface-2) !important; border-top: 1px solid var(--mfx-border) !important;
+      border-radius: 0 0 16px 16px; box-shadow: none !important; padding: 14px 20px !important;
+    }
+    .modal-backdrop { backdrop-filter: blur(4px); }
+    .alert {
+      border-radius: 12px !important; border: 1px solid var(--mfx-border) !important;
+      border-left: 4px solid var(--mfx-accent) !important; text-shadow: none !important;
+    }
+    .alert.alert-success { border-left-color: var(--mfx-good) !important; }
+    .alert.alert-danger, .alert.alert-error { border-left-color: var(--mfx-minus) !important; }
+    .alert.alert-info { border-left-color: var(--mfx-plus) !important; }
+    /* 予算バー内の文字や現在日マーカーを切らないよう高さ固定や overflow: hidden は付けず、古い背景画像だけを外す */
+    .progress {
+      border-radius: 999px !important; box-shadow: none !important;
+      background-color: var(--mfx-surface-2) !important; background-image: none !important;
+    }
+    .progress .bar { border-radius: 999px !important; box-shadow: none !important; background-image: none !important; }
+
     /* 広告の列を消して本文を広げる */
     .mf-col-custom-ad, [class*="tag-manager-ad"], [id^="div-gpt-ad"], iframe[id^="google_ads"] { display: none !important; }
     .mf-col-custom-content-body { width: 100% !important; float: none !important; }
 
-    /* 入出金ページ: 説明文と月次収支の表を数字のカードに置き換え、カレンダーは開閉式にして一覧を上に寄せる */
+    /* 入出金ページ: 説明文と月次収支の表を KPI カードに置き換え、カレンダーは開閉式にして一覧を上に寄せる */
     #kakeibo p.explain, #in_out p.explain { display: none !important; }
     .mfx-cf #monthly_total { display: none !important; }
     .mfx-cf:not(.mfx-cal-open) #kakeibo .mf-col-custom-body { display: none !important; }
-    #mfx-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 12px; margin: 14px 0 22px; clear: both; }
-    .mfx-stat { background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 12px; padding: 12px 16px; }
-    .mfx-stat-label { font-size: 12px; color: var(--mfx-muted); }
-    .mfx-stat-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+    #mfx-summary {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 14px;
+      margin: 14px 0 20px; clear: both; align-items: stretch;
+    }
+    .mfx-stat {
+      display: flex; flex-direction: column; justify-content: space-between; min-height: 92px;
+      background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 14px;
+      padding: 14px 18px; box-sizing: border-box;
+    }
+    .mfx-stat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mfx-stat-label { font-size: 12px; font-weight: 600; color: var(--mfx-muted); }
+    .mfx-stat-icon {
+      display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 9px;
+      background: var(--mfx-surface); border: 1px solid var(--mfx-border); color: var(--mfx-muted);
+    }
+    .mfx-stat-icon svg { width: 15px; height: 15px; }
+    .mfx-stat.is-income .mfx-stat-icon { background: var(--mfx-plus-soft); border-color: transparent; color: var(--mfx-plus); }
+    .mfx-stat.is-expense .mfx-stat-icon { background: var(--mfx-minus-soft); border-color: transparent; color: var(--mfx-minus); }
+    .mfx-stat.is-balance .mfx-stat-icon { background: var(--mfx-accent-soft); border-color: transparent; color: var(--mfx-accent-text); }
+    .mfx-stat-value {
+      font-size: clamp(18px, 2vw, 24px); font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums;
+      margin-top: 6px; line-height: 1.2; white-space: nowrap;
+    }
+    .mfx-stat-sub { display: flex; align-items: center; gap: 8px; margin-top: 8px; min-height: 20px; }
+    .mfx-stat-meta { font-size: 11.5px; color: var(--mfx-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .mfx-stat-meter { flex: 1; height: 5px; border-radius: 999px; background: var(--mfx-border); overflow: hidden; }
+    .mfx-stat-meter-fill { display: block; height: 100%; border-radius: 999px; background: var(--mfx-minus); }
+    .mfx-rate-badge {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+    }
+    .mfx-rate-badge.is-good { background: var(--mfx-good-soft); color: var(--mfx-good); }
+    .mfx-rate-badge.is-bad { background: var(--mfx-minus-soft); color: var(--mfx-minus); }
+
+    .mfx-summary-actions { display: flex; align-items: center; }
     #mfx-cal-toggle {
-      align-self: center; padding: 8px 14px; border-radius: 9px; border: 1px solid var(--mfx-border);
-      background: var(--mfx-surface); color: var(--mfx-text); font-size: 13px; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 11px;
+      border: 1px solid var(--mfx-border-strong); background: var(--mfx-surface); color: var(--mfx-text);
+      font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap;
     }
     #mfx-cal-toggle:hover { background: var(--mfx-hover); }
-    #cf-detail-table thead th { position: sticky; top: 0; z-index: 2; padding: 8px !important; font-size: 12px; }
-    #cf-detail-table td { padding: 6px 8px !important; font-size: 13px; }
-    #cf-detail-table td.date { white-space: nowrap; color: var(--mfx-muted); }
-    #cf-detail-table td.amount { text-align: right; font-weight: 600; white-space: nowrap; }
-    #cf-detail-table .btn-small { padding: 2px 8px !important; font-size: 12px !important; }
+    #mfx-cal-toggle svg { width: 16px; height: 16px; color: var(--mfx-muted); }
 
-    /* ホーム: 資産の列と中央の列を、カードを並べたダッシュボードにする。id が汎用的なので #home があるページに限る */
-    body:has(#home) .container-large #main-container { background: transparent !important; box-shadow: none !important; padding: 0 !important; }
-    body:has(#home) #js-content-body { display: grid !important; grid-template-columns: 300px minmax(0, 1fr); gap: 20px; align-items: start; }
-    body:has(#home) :is(#js-content-body, #js-mf-main-content > div)::before, body:has(#home) :is(#js-content-body, #js-mf-main-content > div)::after { display: none !important; }
+    /* 入出金統合ツールバー */
+    .mfx-toolbar {
+      display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; margin: 14px 0 12px;
+      background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 14px;
+    }
+    .mfx-toolbar-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .mfx-search-wrap { position: relative; flex: 1 1 280px; min-width: 220px; display: flex; align-items: center; }
+    .mfx-search-icon {
+      position: absolute; left: 11px; display: inline-flex; color: var(--mfx-muted); pointer-events: none;
+    }
+    .mfx-search-icon svg { width: 15px; height: 15px; }
+    #mfx-filter {
+      width: 100%; height: 36px; margin: 0 !important; padding: 0 36px 0 34px !important; box-sizing: border-box !important;
+      font-size: 13.5px !important; background: var(--mfx-surface) !important;
+    }
+    .mfx-search-kbd { position: absolute; right: 9px; pointer-events: none; }
+    .mfx-search-clear { position: absolute; right: 4px; width: 26px; height: 26px; }
+    .mfx-select {
+      height: 36px !important; margin: 0 !important; padding: 0 10px !important; font-size: 13px !important;
+      max-width: 200px; box-sizing: border-box !important; cursor: pointer;
+    }
+    .mfx-reset-btn {
+      height: 36px; padding: 0 12px; border: 1px solid var(--mfx-border-strong); border-radius: 9px;
+      background: var(--mfx-surface); color: var(--mfx-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    }
+    .mfx-reset-btn:hover { background: var(--mfx-hover); color: var(--mfx-text); }
+
+    .mfx-toolbar-bottom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .mfx-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+    .mfx-chip {
+      display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px;
+      border: 1px solid var(--mfx-border-strong); border-radius: 999px; background: var(--mfx-surface);
+      color: var(--mfx-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    }
+    .mfx-chip:hover { background: var(--mfx-hover); color: var(--mfx-text); }
+    .mfx-chip.is-active {
+      background: var(--mfx-accent-soft); border-color: var(--mfx-accent); color: var(--mfx-accent-text); font-weight: 600;
+    }
+    .mfx-chip-badge {
+      display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
+      border-radius: 999px; background: var(--mfx-warn-badge-bg); color: var(--mfx-warn-badge-fg); font-size: 11px; font-weight: 700;
+      font-variant-numeric: tabular-nums; box-sizing: border-box;
+    }
+    .mfx-live-summary {
+      margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      font-size: 12.5px; font-variant-numeric: tabular-nums;
+    }
+    .mfx-live-count { color: var(--mfx-muted); font-weight: 600; }
+    .mfx-live-note { color: var(--mfx-muted); font-size: 11.5px; }
+    .mfx-live-warn {
+      padding: 2px 8px; border-radius: 999px; background: var(--mfx-warn-bg); color: var(--mfx-warn-text);
+      font-size: 11.5px; font-weight: 600;
+    }
+    .mfx-live-pill {
+      padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .mfx-live-pill.is-plus { background: var(--mfx-plus-soft); color: var(--mfx-plus); }
+    .mfx-live-pill.is-minus { background: var(--mfx-minus-soft); color: var(--mfx-minus); }
+
+    /* 明細テーブル */
+    #cf-detail-table thead th { position: sticky; top: 0; z-index: 2; padding: 10px 8px !important; font-size: 12px; }
+    #cf-detail-table td { padding: 8px 8px !important; font-size: 13px; }
+    #cf-detail-table td.date { white-space: nowrap; color: var(--mfx-muted); font-variant-numeric: tabular-nums; }
+    #cf-detail-table td.amount { text-align: right; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    #cf-detail-table .btn-small { padding: 3px 9px !important; font-size: 12px !important; border-radius: 7px !important; }
+    #cf-detail-table tr.mfx-transfer-row td { opacity: .78; }
+    #cf-detail-table tr.mf-grayout td { opacity: .55; }
+
+    /* ホーム: 資産の列と中央の列を、Bento Grid 風のダッシュボードにする。id が汎用的なので #home があるページに限る */
+    body:has(#home) .container-large #main-container {
+      background: transparent !important; border: 0 !important; box-shadow: none !important; padding: 0 !important;
+    }
+    body:has(#home) #js-content-body { display: grid !important; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; align-items: start; }
+    body:has(#home) :is(#js-content-body, #js-mf-main-content > div)::before,
+    body:has(#home) :is(#js-content-body, #js-mf-main-content > div)::after { display: none !important; }
     body:has(#home) :is(.home-col-assets, .mf-col-custom-home) { float: none !important; width: auto !important; margin: 0 !important; padding: 0 !important; }
     body:has(#home) .home-col-assets .main-container-margin-top { margin: 0 !important; display: flex; flex-direction: column; gap: 20px; }
     body:has(#home) #js-mf-main-content > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
     body:has(#home) :is(.home-col-assets #user-info, .home-col-assets section.accounts, #js-mf-main-content > div > *) {
-      background: var(--mfx-surface) !important; border-radius: var(--mfx-radius); box-shadow: var(--mfx-shadow);
-      padding: 20px !important; margin: 0 !important; box-sizing: border-box; min-width: 0;
+      background: var(--mfx-surface) !important; border: 1px solid var(--mfx-border); border-radius: var(--mfx-radius);
+      box-shadow: var(--mfx-shadow); padding: 22px !important; margin: 0 !important; box-sizing: border-box; min-width: 0;
     }
     body:has(#home) :is(#cf-info, #assets-info) { grid-column: 1 / -1; }
+    body:has(#home) .home-col-assets #user-info .heading-radius-box {
+      font-variant-numeric: tabular-nums; letter-spacing: -.02em;
+    }
+
+    /* レスポンシブ: 中幅以下でホームのグリッドとサマリーが窮屈にならないよう折り返す */
+    @media (max-width: 1180px) {
+      body:has(#home) #js-content-body { grid-template-columns: minmax(0, 1fr); }
+      #mfx-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .mfx-summary-actions { grid-column: 1 / -1; justify-content: flex-end; }
+    }
+    @media (max-width: 980px) {
+      #mfx-summary { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+    }
+    @media (max-width: 820px) {
+      .container-large, .header-inner-container { padding-left: 16px; padding-right: 16px; }
+      .container-large #main-container { padding: 18px 16px; }
+      body:has(#home) #js-mf-main-content > div { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    /* コマンドパレット */
+    .mfx-palette-backdrop {
+      position: fixed; inset: 0; z-index: 2000; display: flex; align-items: flex-start; justify-content: center;
+      padding: 12vh 16px 24px; background: rgba(15, 23, 42, .45); backdrop-filter: blur(6px);
+      box-sizing: border-box;
+    }
+    .mfx-palette-backdrop[hidden] { display: none !important; }
+    .mfx-palette {
+      width: 100%; max-width: 560px; max-height: 70vh; display: flex; flex-direction: column; overflow: hidden;
+      background: var(--mfx-surface); border: 1px solid var(--mfx-border-strong); border-radius: 16px;
+      box-shadow: var(--mfx-shadow-lg);
+    }
+    .mfx-palette-head {
+      display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--mfx-border);
+    }
+    .mfx-palette-icon { display: inline-flex; color: var(--mfx-muted); }
+    .mfx-palette-icon svg { width: 18px; height: 18px; }
+    #mfx-palette-input {
+      flex: 1; border: 0 !important; background: transparent !important; box-shadow: none !important;
+      font-size: 15px !important; padding: 4px 0 !important; margin: 0 !important; color: var(--mfx-text) !important;
+    }
+    #mfx-palette-input:focus { outline: none !important; box-shadow: none !important; }
+    .mfx-palette-list { overflow-y: auto; padding: 8px; flex: 1; }
+    .mfx-palette-group {
+      padding: 8px 10px 4px; font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--mfx-muted);
+    }
+    .mfx-palette-item {
+      display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: 10px;
+      background: transparent; color: var(--mfx-text); font-size: 13.5px; cursor: pointer; text-align: left; box-sizing: border-box;
+    }
+    .mfx-palette-item.is-selected { background: var(--mfx-accent-soft); color: var(--mfx-accent-text); font-weight: 600; }
+    .mfx-palette-item-ic { display: inline-flex; color: var(--mfx-muted); flex: none; }
+    .mfx-palette-item.is-selected .mfx-palette-item-ic { color: var(--mfx-accent); }
+    .mfx-palette-item-ic svg { width: 16px; height: 16px; }
+    .mfx-palette-item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mfx-palette-item-group { font-size: 11px; color: var(--mfx-muted); font-weight: 500; flex: none; }
+    .mfx-palette-empty { padding: 28px 16px; text-align: center; color: var(--mfx-muted); font-size: 13.5px; }
+    .mfx-palette-foot {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 9px 16px;
+      border-top: 1px solid var(--mfx-border); background: var(--mfx-surface-2); color: var(--mfx-muted); font-size: 11.5px;
+    }
+    .mfx-palette-foot span { display: inline-flex; align-items: center; gap: 4px; }
 
     /* グラフ（Highcharts）の文字と罫線を配色に合わせる */
     .highcharts-background { fill: transparent !important; }
@@ -1012,59 +2156,51 @@
     /* Chart.js のグラフ（.mfx-chart）は配色を直接差し替える。それ以外の canvas は CSS で色を変えられないので、
        明暗だけを反転する（色相は 180 度回して元の色味に戻す） */
     html[data-mfx-theme="dark"] #wrap canvas:not(.mfx-chart) { filter: invert(1) hue-rotate(180deg); }
-    /* 予算の進捗バーの地は白い画像なので、色の判定では拾えない */
-    html[data-mfx-theme="dark"] .progress { background-image: none !important; }
 
     /* カレンダー: 月の操作をボタンの列にし、日付・金額に強弱を付ける。fullcalendar は列幅と金額の位置を JS で決めるので、幅と位置には触らない */
-    #kakeibo .monthController { float: none !important; width: auto !important; margin: 0 0 12px !important; }
+    #kakeibo .monthController { float: none !important; width: auto !important; margin: 0 0 14px !important; }
     #kakeibo .monthController > div { display: flex; align-items: center; gap: 8px; }
     #kakeibo .monthController > div > div { float: none !important; width: auto !important; margin: 0 !important; }
-    #kakeibo .fc-header-title h2 { margin: 0 8px; font-size: 18px; font-weight: 700; line-height: 32px; font-variant-numeric: tabular-nums; }
+    #kakeibo .fc-header-title h2 { margin: 0 8px; font-size: 18px; font-weight: 700; line-height: 34px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
     #kakeibo .fc-button {
-      display: inline-flex; align-items: center; height: 32px; padding: 0 12px; margin: 0 !important; box-sizing: border-box; cursor: pointer;
-      border: 1px solid var(--mfx-border) !important; border-radius: 8px !important; background: var(--mfx-surface) !important; color: var(--mfx-text) !important;
+      display: inline-flex; align-items: center; height: 34px; padding: 0 12px; margin: 0 !important; box-sizing: border-box; cursor: pointer;
+      border: 1px solid var(--mfx-border-strong) !important; border-radius: 9px !important; background: var(--mfx-surface) !important; color: var(--mfx-text) !important;
     }
     #kakeibo .fc-button:hover { background: var(--mfx-hover) !important; }
     #kakeibo :is(.fc-button-inner, .fc-button-content) {
       float: none !important; height: auto !important; margin: 0 !important; padding: 0 !important; border: 0 !important;
-      background: transparent !important; color: inherit !important; font-size: 13px; line-height: 1;
+      background: transparent !important; color: inherit !important; font-size: 13px; font-weight: 500; line-height: 1;
     }
     #kakeibo .fc-button-effect { display: none !important; }
-    #kakeibo .fc-widget-header { padding: 6px 0 !important; font-size: 12px; font-weight: 600; color: var(--mfx-muted) !important; background: var(--mfx-surface-2) !important; }
+    #kakeibo .fc-widget-header { padding: 8px 0 !important; font-size: 12px; font-weight: 600; color: var(--mfx-muted) !important; background: var(--mfx-surface-2) !important; }
     #kakeibo :is(.fc-widget-header, .fc-widget-content) { border-color: var(--mfx-border) !important; }
     #kakeibo th.fc-sun, #kakeibo td.fc-sun .fc-day-number { color: var(--mfx-minus) !important; }
     #kakeibo th.fc-sat, #kakeibo td.fc-sat .fc-day-number { color: var(--mfx-plus) !important; }
     #kakeibo .fc-day-number { float: none !important; padding: 6px 8px 0 !important; text-align: left; font-size: 12px; font-weight: 600; color: var(--mfx-muted); }
     #kakeibo .fc-today { background: var(--mfx-accent-soft) !important; }
-    #kakeibo .fc-today .fc-day-number { color: var(--mfx-accent-text) !important; }
+    #kakeibo .fc-today .fc-day-number { color: var(--mfx-accent-text) !important; font-weight: 700; }
     #kakeibo td.fc-other-month { background: var(--mfx-surface-2) !important; }
     #kakeibo .fc-other-month .fc-day-number, #kakeibo .mfx-ev-other { opacity: .35; }
     #kakeibo :is(.fc-event, .fc-event-inner) { background: transparent !important; border-color: transparent !important; }
     #kakeibo .fc-event-title { font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
     #kakeibo .fc-event .minus-color { font-size: 13px; font-weight: 600; }
     /* 手入力の鉛筆は 42 マスすべてにあって目に付くので薄くし、マスに乗せたときだけ濃くする */
-    #kakeibo .calender-edit-item { opacity: .25; }
+    #kakeibo .calender-edit-item { opacity: .22; }
     #kakeibo td.fc-widget-content:hover .calender-edit-item, #kakeibo .calender-edit-item:focus-visible { opacity: 1; }
     #kakeibo td.fc-widget-content.mfx-spend {
       background-image: linear-gradient(var(--mfx-minus), var(--mfx-minus)) !important; background-repeat: no-repeat !important;
       background-position: left bottom !important; background-size: calc(var(--mfx-spend) * 100%) 4px !important;
     }
 
-    /* このスクリプトが足す要素 */
+    /* このスクリプトが足す補助クラス */
     tr.mfx-hidden { display: none; }
     tr.mfx-uncategorized td { background: var(--mfx-warn-bg) !important; }
     tr.mfx-uncategorized td:first-child { box-shadow: inset 3px 0 0 var(--mfx-warn); }
-    .mfx-filter-box { display: flex; gap: 12px; align-items: center; margin: 12px 0; }
-    #mfx-filter { flex: 1; max-width: 480px; height: 36px; padding: 0 12px; font-size: 14px; background: var(--mfx-surface-2) !important; }
-    #mfx-filter:focus { background: var(--mfx-surface) !important; }
-    .mfx-count { color: var(--mfx-muted); font-variant-numeric: tabular-nums; }
-    .mfx-inst-box { margin-top: 4px; }
     /* 収支内訳の割合の列。文字の読みやすさを保つため、棒は薄い色にする */
     td.mfx-share {
-      background-image: linear-gradient(to right, color-mix(in srgb, var(--mfx-minus) 22%, transparent) var(--mfx-share), transparent 0) !important;
+      background-image: linear-gradient(to right, color-mix(in srgb, var(--mfx-minus) 20%, transparent) var(--mfx-share), transparent 0) !important;
       font-variant-numeric: tabular-nums;
     }
-    #mfx-inst { width: 100%; max-width: 180px; height: 28px; padding: 0 6px; font-size: 12px; font-weight: 400; }
 
     /* アニメーション。OS で「視差効果を減らす」を選んでいる人には動かさない。
        fill-mode は backwards にして、終わったら元の指定に戻す（both だと終わったあとも transform が残り、
@@ -1072,33 +2208,40 @@
     @media (prefers-reduced-motion: no-preference) {
       @keyframes mfx-rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
       @keyframes mfx-slide { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
+      @keyframes mfx-pop { from { opacity: 0; transform: translateY(-6px) scale(.98); } to { opacity: 1; transform: none; } }
       .container-large #main-container,
       /* :is() だと中の #user-info の詳細度になり、下の section.accounts の animation-delay が負けるので :where() にする */
       body:has(#home) :where(.home-col-assets #user-info, .home-col-assets section.accounts, #js-mf-main-content > div > *),
       .mfx-stat, .mfx-cal-open #kakeibo .mf-col-custom-body {
-        animation: mfx-rise .5s cubic-bezier(.2, .7, .2, 1) backwards;
+        animation: mfx-rise .45s cubic-bezier(.2, .7, .2, 1) backwards;
       }
-      body:has(#home) #js-mf-main-content > div > :nth-child(2), .mfx-stat:nth-child(2) { animation-delay: .06s; }
-      body:has(#home) #js-mf-main-content > div > :nth-child(3), .mfx-stat:nth-child(3) { animation-delay: .12s; }
-      body:has(#home) #js-mf-main-content > div > :nth-child(4) { animation-delay: .18s; }
-      body:has(#home) .home-col-assets section.accounts { animation-delay: .1s; }
-      .mfx-nav > li { animation: mfx-slide .4s cubic-bezier(.2, .7, .2, 1) backwards; }
-      .mfx-nav > li:nth-child(2) { animation-delay: .03s; }
-      .mfx-nav > li:nth-child(3) { animation-delay: .06s; }
-      .mfx-nav > li:nth-child(4) { animation-delay: .09s; }
-      .mfx-nav > li:nth-child(5) { animation-delay: .12s; }
-      .mfx-nav > li:nth-child(6) { animation-delay: .15s; }
-      .mfx-nav > li:nth-child(7) { animation-delay: .18s; }
-      .mfx-nav > li:nth-child(n+8) { animation-delay: .21s; }
+      .mfx-palette { animation: mfx-pop .16s cubic-bezier(.2, .7, .2, 1); }
+      body:has(#home) #js-mf-main-content > div > :nth-child(2), .mfx-stat:nth-child(2) { animation-delay: .05s; }
+      body:has(#home) #js-mf-main-content > div > :nth-child(3), .mfx-stat:nth-child(3) { animation-delay: .1s; }
+      body:has(#home) #js-mf-main-content > div > :nth-child(4) { animation-delay: .15s; }
+      body:has(#home) .home-col-assets section.accounts { animation-delay: .08s; }
+      .mfx-nav > li { animation: mfx-slide .35s cubic-bezier(.2, .7, .2, 1) backwards; }
+      .mfx-nav > li:nth-child(2) { animation-delay: .025s; }
+      .mfx-nav > li:nth-child(3) { animation-delay: .05s; }
+      .mfx-nav > li:nth-child(4) { animation-delay: .075s; }
+      .mfx-nav > li:nth-child(5) { animation-delay: .1s; }
+      .mfx-nav > li:nth-child(6) { animation-delay: .125s; }
+      .mfx-nav > li:nth-child(7) { animation-delay: .15s; }
+      .mfx-nav > li:nth-child(n+8) { animation-delay: .175s; }
       /* 自前の要素は darkify の対象外なので、色の transition を付けても判定を誤らない */
-      .mfx-nav a, #mfx-theme-toggle, #mfx-cal-toggle { transition: background-color .15s, color .15s; }
-      .mfx-nav svg { transition: transform .2s; }
-      .mfx-nav a:hover svg { transform: scale(1.12); }
+      body:has(.global-menu) #wrap, body:has(.global-menu) > footer { transition: margin-left .22s cubic-bezier(.2, .7, .2, 1); }
+      #mfx-sidebar { transition: width .22s cubic-bezier(.2, .7, .2, 1); }
+      #kakeibo .calender-edit-item { transition: opacity .15s; }
+      .mfx-nav a, .mfx-cmd-trigger, .mfx-theme-opt, #mfx-theme-toggle, #mfx-cal-toggle, .mfx-chip, .mfx-reset-btn, .mfx-icon-btn {
+        transition: background-color .15s, color .15s, border-color .15s;
+      }
+      .mfx-nav svg { transition: transform .2s, color .15s; }
+      .mfx-nav a:hover svg { transform: scale(1.1); }
       /* 浮き上がるのは中にメニューを持たない数字のカードだけ。メニューを持つカードを浮かせると、開いたメニューが隣のカードの下に潜る */
-      .mfx-stat { transition: transform .2s, box-shadow .2s; }
-      .mfx-stat:hover { transform: translateY(-2px); box-shadow: var(--mfx-shadow); }
-      #mfx-cal-toggle:active, #mfx-theme-toggle:active { transform: scale(.97); }
-      ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .3s; }
+      .mfx-stat { transition: transform .2s, box-shadow .2s, border-color .2s; }
+      .mfx-stat:hover { transform: translateY(-2px); box-shadow: var(--mfx-shadow); border-color: var(--mfx-border-strong); }
+      #mfx-cal-toggle:active, #mfx-theme-toggle:active, .mfx-chip:active { transform: scale(.97); }
+      ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .28s; }
     }
   `;
 
@@ -1108,15 +2251,62 @@
 
     document.addEventListener('keydown', (e) => {
       const filter = document.querySelector('#mfx-filter');
-      const action = keyAction(e, filter, isModalOpen());
-      if (action === 'clear') {
+      // まず modalOpen=false で候補アクションを求め、モーダルと競合しうる操作のときだけ isModalOpen() を評価する
+      const candidate = keyAction(e, filter, false, paletteOpen);
+      if (!candidate) return;
+      const action = candidate === 'clear' || candidate === 'blur' || candidate.startsWith('palette-')
+        ? candidate
+        : keyAction(e, filter, isModalOpen(), paletteOpen);
+      if (!action) return;
+
+      if (action === 'palette') {
+        e.preventDefault();
+        if (paletteOpen) closePalette();
+        else openPalette();
+      } else if (action === 'palette-close') {
+        e.preventDefault();
+        closePalette();
+      } else if (action === 'palette-trap') {
+        e.preventDefault();
+        document.querySelector('#mfx-palette-input')?.focus();
+      } else if (action === 'palette-next') {
+        e.preventDefault();
+        if (paletteItems.length) {
+          paletteIndex = (paletteIndex + 1) % paletteItems.length;
+          syncPaletteSelection();
+        }
+      } else if (action === 'palette-prev') {
+        e.preventDefault();
+        if (paletteItems.length) {
+          paletteIndex = (paletteIndex - 1 + paletteItems.length) % paletteItems.length;
+          syncPaletteSelection();
+        }
+      } else if (action === 'palette-run') {
+        e.preventDefault();
+        runPaletteItem();
+      } else if (action === 'clear') {
         filter.value = '';
-        refresh();
-      } else if (action === 'blur') filter.blur();
-      else if (action === 'focus') {
+        applyFilterOnly();
+      } else if (action === 'blur') {
+        filter.blur();
+      } else if (action === 'focus') {
         e.preventDefault();
         filter.focus();
-      } else if (action && clickMonthButton(action === 'prev' ? -1 : 1)) e.preventDefault();
+      } else if (action === 'sidebar') {
+        if (document.querySelector('#mfx-sidebar')) {
+          e.preventDefault();
+          setSidebarCollapsed(!document.documentElement.classList.contains('mfx-sidebar-collapsed'));
+        }
+      } else if (action === 'calendar') {
+        if (document.querySelector('#mfx-cal-toggle')) {
+          e.preventDefault();
+          setCalendarOpen(!document.documentElement.classList.contains('mfx-cal-open'));
+        }
+      } else if (action === 'uncategorized') {
+        if (toggleUncategorizedFilter()) e.preventDefault();
+      } else if ((action === 'prev' || action === 'next') && clickMonthButton(action === 'prev' ? -1 : 1)) {
+        e.preventDefault();
+      }
     });
 
     // 月の切り替えやカテゴリ編集で表が Ajax で差し替わるので、そのたびに付け直す。ダークモード中は足された要素の色も直す
@@ -1125,6 +2315,7 @@
     new MutationObserver((records) => {
       const foreign = records.filter((r) => !isOwnMutation(r));
       if (!foreign.length) return;
+      rowCache = new WeakMap();
       if (document.documentElement.dataset.mfxTheme === 'dark') {
         for (const r of foreign) for (const n of r.addedNodes) if (n.nodeType === 1) added.push(n);
       }
@@ -1135,7 +2326,7 @@
         refresh();
         const nodes = added;
         added = [];
-        darkify(nodes);
+        if (nodes.length && document.documentElement.dataset.mfxTheme === 'dark') darkify(nodes);
       });
     }).observe(document.body, { childList: true, subtree: true });
 
@@ -1149,6 +2340,7 @@
     (document.head ?? document.documentElement).append(style);
     darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
     document.documentElement.dataset.mfxTheme = resolveTheme(readThemePref(), darkQuery.matches);
+    if (readStorage(SIDEBAR_KEY) === '1') document.documentElement.classList.add('mfx-sidebar-collapsed');
     darkQuery.addEventListener('change', () => {
       if (readThemePref() === 'auto') applyTheme();
     });
@@ -1162,7 +2354,8 @@
     module.exports = {
       normalize, matchesQuery, isTypingTarget, isOwnMutation,
       resolveTheme, nextThemePref, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
-      parseAmount, formatAmount, countUp, institutionOptions, spendLevels,
+      parseAmount, parseRowAmount, formatAmount, savingsRate, countUp, institutionOptions,
+      matchesRowFilters, summarizeFilteredRows, filterCommands, spendLevels,
       ratiosToMax, formatYenCompact, shortDateLabel, parseColor, seriesColor, isStackTop, netSeries,
       keyAction, isModalOpen, wrapBesideBars, styleChart,
     };

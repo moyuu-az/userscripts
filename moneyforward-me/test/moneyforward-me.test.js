@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const {
   normalize, matchesQuery, isTypingTarget, isOwnMutation,
   resolveTheme, nextThemePref, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
-  parseAmount, formatAmount, countUp, institutionOptions, spendLevels,
+  parseAmount, parseRowAmount, formatAmount, savingsRate, countUp, institutionOptions,
+  matchesRowFilters, summarizeFilteredRows, filterCommands, spendLevels,
   ratiosToMax, formatYenCompact, shortDateLabel, parseColor, seriesColor, isStackTop, netSeries,
   keyAction, isModalOpen, wrapBesideBars, styleChart,
 } = require('../moneyforward-me.user.js');
@@ -176,10 +177,12 @@ test('classifyFg: ダークのボタンの文字色（本文色・アクセン�
   assert.equal(classifyFg(parseRgb('rgb(31, 35, 40)'))?.cls, 'mfx-dk-fgt');
 });
 
-test('isLightBorder: 明るい枠線だけを置き換える', () => {
+test('isLightBorder: 明るい枠線だけを置き換える。ダーク用の半透明白は除外する', () => {
   assert.equal(isLightBorder(parseRgb('rgb(221, 221, 221)')), true);
   assert.equal(isLightBorder(parseRgb('rgb(51, 51, 51)')), false);
   assert.equal(isLightBorder(parseRgb('rgba(255, 255, 255, 0)')), false);
+  assert.equal(isLightBorder(parseRgb('rgba(255, 255, 255, 0.09)')), false);
+  assert.equal(isLightBorder(parseRgb('rgba(255, 255, 255, 0.16)')), false);
   assert.equal(isLightBorder(null), false);
 });
 
@@ -602,4 +605,141 @@ test('styleChart: 円グラフはドーナツにし、MF の系列ごとの cuto
   assert.equal(options.plugins.centerText, false); // 穴の合計と重ならないよう、MF の中央の文字は止める
   assert.deepEqual(data.datasets[0].backgroundColor, ['rgba(255, 255, 255, 1)', 'rgba(0, 0, 0, 1)']);
   assert.equal(data.datasets.some((ds) => ds.mfxNet), false);
+});
+
+test('parseRowAmount: 明細セルの金額（符号・円・振替注記・全角括弧付き）を読み、読めない値は null', () => {
+  assert.equal(parseRowAmount('-1,234'), -1234);
+  assert.equal(parseRowAmount('−1,234円'), -1234);
+  assert.equal(parseRowAmount('+12,000'), 12000);
+  assert.equal(parseRowAmount('+1,234円'), 1234);
+  assert.equal(parseRowAmount('-1,234円 (振替)'), -1234);
+  assert.equal(parseRowAmount('50,000 (振替)'), 50000);
+  assert.equal(parseRowAmount('50,000（振替）'), 50000);
+  assert.equal(parseRowAmount('-3,500(振替)'), -3500);
+  assert.equal(parseRowAmount('  -0  '), 0);
+  assert.equal(Object.is(parseRowAmount('-0'), -0), false);
+  assert.equal(parseRowAmount('0'), 0);
+  assert.equal(parseRowAmount('---'), null);
+  assert.equal(parseRowAmount(''), null);
+  assert.equal(parseRowAmount(','), null);
+  assert.equal(parseRowAmount(null), null);
+  assert.equal(parseRowAmount(undefined), null);
+});
+
+test('savingsRate: 収入に対する収支の割合を小数 1 桁で求め、収入が 0 以下や非有限値なら null', () => {
+  assert.equal(savingsRate(300000, 75000), 25);
+  assert.equal(savingsRate(300000, 100000), 33.3);
+  assert.equal(savingsRate(300000, 0), 0);
+  assert.equal(Object.is(savingsRate(300000, -1), -0), false);
+  assert.equal(savingsRate(200000, -50000), -25);
+  assert.equal(savingsRate(0, 0), null);
+  assert.equal(savingsRate(-1000, -500), null);
+  assert.equal(savingsRate(NaN, 1000), null);
+  assert.equal(savingsRate(Infinity, 1000), null);
+  assert.equal(savingsRate(null, 1000), null);
+  assert.equal(savingsRate(undefined, undefined), null);
+});
+
+test('matchesRowFilters: 検索語・口座・大項目・種別チップ・振替除外を複合して判定する', () => {
+  const expense = { text: 'セブンイレブン -540 食費 楽天カード', institution: '楽天カード', category: '食費', amount: -540, isUncategorized: false, isTransfer: false };
+  const income = { text: '給与 +300,000 収入 メイン銀行', institution: 'メイン銀行', category: '収入', amount: 300000, isUncategorized: false, isTransfer: false };
+  const uncat = { text: '謎の引き落とし -2,000 未分類 楽天カード', institution: '楽天カード', category: '未分類', amount: -2000, isUncategorized: true, isTransfer: false };
+  const transfer = { text: 'カード引き落とし -50,000 (振替) メイン銀行', institution: 'メイン銀行', category: '振替', amount: -50000, isUncategorized: false, isTransfer: true };
+  const zero = { text: 'ポイント利用 0', institution: '', category: '', amount: 0, isUncategorized: false, isTransfer: false };
+  const missing = { amount: null, isUncategorized: false, isTransfer: false };
+
+  assert.equal(matchesRowFilters(expense, { kind: 'expense', institution: '楽天カード', category: '食費', query: 'セブン 540' }), true);
+  assert.equal(matchesRowFilters(expense, { kind: 'income' }), false);
+  assert.equal(matchesRowFilters(income, { kind: 'income' }), true);
+  assert.equal(matchesRowFilters(uncat, { kind: 'uncategorized' }), true);
+  assert.equal(matchesRowFilters(expense, { kind: 'uncategorized' }), false);
+  assert.equal(matchesRowFilters(transfer, { hideTransfer: true }), false);
+  assert.equal(matchesRowFilters(transfer, { hideTransfer: false }), true);
+  assert.equal(matchesRowFilters(expense, { category: '交通費' }), false);
+  assert.equal(matchesRowFilters(expense, { institution: 'メイン銀行' }), false);
+  assert.equal(matchesRowFilters(zero, { kind: 'expense' }), false);
+  assert.equal(matchesRowFilters(zero, { kind: 'income' }), false);
+  assert.equal(matchesRowFilters(missing, { kind: 'expense' }), false);
+  assert.equal(matchesRowFilters(missing, { kind: 'income' }), false);
+  assert.equal(matchesRowFilters(missing), true);
+});
+
+test('summarizeFilteredRows: 振替と計算対象外を金額集計から除きつつ件数と除外数を二重計上せず数える', () => {
+  const rows = [
+    { amount: 300000, isExcluded: false, isTransfer: false },
+    { amount: -45000, isExcluded: false, isTransfer: false },
+    { amount: -5000, isExcluded: false, isTransfer: false },
+    { amount: 0, isExcluded: false, isTransfer: false },
+    { amount: -20000, isExcluded: true, isTransfer: true },
+    { amount: -10000, isExcluded: true, isTransfer: false },
+    { amount: null, isExcluded: false, isTransfer: false },
+  ];
+  assert.deepEqual(summarizeFilteredRows(rows), {
+    count: 7,
+    income: 300000,
+    expense: 50000,
+    net: 250000,
+    excludedCount: 2,
+  });
+  assert.deepEqual(summarizeFilteredRows([{ amount: -1200, isExcluded: false, isTransfer: false }]), {
+    count: 1, income: 0, expense: 1200, net: -1200, excludedCount: 0,
+  });
+  assert.deepEqual(summarizeFilteredRows([]), { count: 0, income: 0, expense: 0, net: 0, excludedCount: 0 });
+});
+
+test('filterCommands: タイトル前方一致 > タイトル部分一致 > キーワード一致の順で絞り込む', () => {
+  const commands = [
+    { id: 'kw', title: 'ホーム', group: 'ページ移動', keywords: '家計簿 home /' },
+    { id: 'partial', title: '今月の家計簿を見る', group: '操作' },
+    { id: 'prefix', title: '家計簿 / 収支内訳', group: 'ページ移動', keywords: 'budget spending' },
+    { id: 'dark', title: 'テーマをダークにする', group: '操作', keywords: 'theme dark' },
+  ];
+  const all = filterCommands(commands, '   ');
+  assert.equal(all.length, 4);
+  assert.notEqual(all, commands);
+  assert.deepEqual(filterCommands(commands, '家計簿').map((c) => c.id), ['prefix', 'partial', 'kw']);
+  assert.deepEqual(filterCommands(commands, 'ＤＡＲＫ').map((c) => c.id), ['dark']);
+  assert.deepEqual(filterCommands(commands, '家計簿　内訳').map((c) => c.id), ['prefix']);
+  assert.deepEqual(filterCommands(commands, '存在しない'), []);
+});
+
+test('keyAction: コマンドパレット（⌘K/Ctrl+K）・パレット内操作・単発ショートカット（[ c u）・ブラウザ標準操作保護', () => {
+  const body = { tagName: 'BODY' };
+  const input = { tagName: 'INPUT', value: '' };
+  // ⌘K / Ctrl+K
+  assert.equal(keyAction({ key: 'k', metaKey: true, target: body }, input), 'palette');
+  assert.equal(keyAction({ key: 'K', ctrlKey: true, target: input }, input), 'palette');
+  assert.equal(keyAction({ key: 'k', metaKey: true, shiftKey: true, target: body }, input), null);
+  assert.equal(keyAction({ key: 'k', ctrlKey: true, altKey: true, target: body }, input), null);
+  assert.equal(keyAction({ key: 'k', metaKey: true, target: body }, input, true), null); // MF モーダル開時は抑止
+  assert.equal(keyAction({ key: 'k', metaKey: true, isComposing: true, target: body }, input), null);
+
+  // ブラウザ標準の修飾キー操作（コピー等）を奪わない
+  assert.equal(keyAction({ key: 'c', metaKey: true, target: body }, input), null);
+  assert.equal(keyAction({ key: 'c', ctrlKey: true, target: body }, input), null);
+  assert.equal(keyAction({ key: 'u', metaKey: true, target: body }, input), null);
+  assert.equal(keyAction({ key: '[', metaKey: true, target: body }, input), null);
+
+  // パレット開時
+  assert.equal(keyAction({ key: 'Escape', target: input }, input, false, true), 'palette-close');
+  assert.equal(keyAction({ key: 'ArrowDown', target: input }, input, false, true), 'palette-next');
+  assert.equal(keyAction({ key: 'ArrowUp', target: input }, input, false, true), 'palette-prev');
+  assert.equal(keyAction({ key: 'Enter', target: input }, input, false, true), 'palette-run');
+  assert.equal(keyAction({ key: 'Tab', target: input }, input, false, true), 'palette-trap');
+  assert.equal(keyAction({ key: 'Enter', isComposing: true, target: input }, input, false, true), null);
+  assert.equal(keyAction({ key: 'Escape', keyCode: 229, target: input }, input, false, true), null);
+  assert.equal(keyAction({ key: 'ArrowLeft', target: body }, input, false, true), null);
+  assert.equal(keyAction({ key: 'c', target: body }, input, false, true), null);
+  assert.equal(keyAction({ key: 'u', target: body }, input, false, true), null);
+  assert.equal(keyAction({ key: '[', target: body }, input, false, true), null);
+  assert.equal(keyAction({ key: '/', target: body }, input, false, true), null);
+  assert.equal(keyAction({ key: 'k', metaKey: true, target: input }, input, false, true), 'palette');
+
+  // 単発ショートカット
+  assert.equal(keyAction({ key: '[', target: body }, input), 'sidebar');
+  assert.equal(keyAction({ key: 'c', target: body }, input), 'calendar');
+  assert.equal(keyAction({ key: 'u', target: body }, input), 'uncategorized');
+  assert.equal(keyAction({ key: 'c', shiftKey: true, target: body }, input), null);
+  assert.equal(keyAction({ key: 'u', target: input }, input), null); // 入力中は奪わない
+  assert.equal(keyAction({ key: '[', target: body }, input, true), null); // モーダル開時は奪わない
 });
