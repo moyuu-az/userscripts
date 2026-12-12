@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward ME Tweaks
 // @namespace    https://github.com/moyuu-az/userscripts
-// @version      3.0.2
+// @version      3.0.3
 // @description  Money Forward ME を上部フローティング・ナビバー、入出金 1 行ヘッダー＋右ペイン並列カレンダー、ホーム総資産ヒーロー＋Bento Grid、円形リビール遷移・コマンドパレットを備えた次世代ワークスペースへ再構築する
 // @match        https://moneyforward.com/*
 // @grant        none
@@ -2127,15 +2127,42 @@
     .mfx-icon-btn:hover { background: var(--mfx-hover); color: var(--mfx-text); }
     .mfx-icon-btn svg { width: 16px; height: 16px; }
 
-    /* 本文コンテナ: 横幅 100%（最大 1520px）を贅沢に使用 */
+    /* 本文コンテナ: 通常時は 1180px に中央整列（.container-large の無い旧ページでもトップバーと左右端を揃えてカードにのせる） */
     .container-large, .header-inner-container {
       width: auto !important; max-width: var(--mfx-max-w); margin-left: auto !important; margin-right: auto !important;
       padding-left: 24px; padding-right: 24px; box-sizing: border-box;
     }
-    #main-container, .mf-col-custom-wrapper { width: auto !important; }
-    .container-large #main-container {
+    .container-large #main-container, .mf-col-custom-wrapper { width: auto !important; }
+    #wrap #main-container {
       background: var(--mfx-surface); border: 1px solid var(--mfx-border); border-radius: var(--mfx-radius);
-      box-shadow: var(--mfx-shadow), var(--mfx-inner-hi); padding: 22px 26px; margin-top: 4px !important; margin-bottom: 36px; box-sizing: border-box;
+      box-shadow: var(--mfx-shadow), var(--mfx-inner-hi); padding: 24px 28px; margin-top: 4px !important; margin-bottom: 36px; box-sizing: border-box;
+    }
+    #wrap :not(.container-large) > #main-container, #wrap > #main-container {
+      width: calc(100% - 48px) !important; max-width: calc(var(--mfx-max-w) - 48px) !important;
+      margin-left: auto !important; margin-right: auto !important;
+    }
+
+    /* 予算設定ページ（#budgets-plan）: 旧 16 列固定グリッド・バナー画像・小計行の色ずれをモダンに整える */
+    #budgets-plan, #budgets-plan .row { width: 100% !important; margin-left: 0 !important; margin-right: 0 !important; }
+    #budgets-plan .row > [class*="span"] { float: none !important; width: 100% !important; margin-left: 0 !important; }
+    #budgets-plan h1.title_header {
+      display: flex; align-items: center; gap: 10px; height: auto !important; margin: 0 0 18px !important; padding: 4px 0 !important;
+      background: none !important; font-size: 20px !important; font-weight: 800 !important; letter-spacing: -.025em;
+      line-height: 1.3 !important; color: var(--mfx-text) !important; text-indent: 0 !important;
+    }
+    #budgets-plan h1.title_header::before {
+      content: ''; width: 5px; height: 1.05em; border-radius: 999px; flex: none;
+      background: linear-gradient(180deg, var(--mfx-accent), color-mix(in srgb, var(--mfx-accent) 55%, #fbbf24));
+    }
+    #budgets-plan table { width: 100% !important; margin-bottom: 18px !important; }
+    #budgets-plan table tr.header th {
+      background: var(--mfx-surface-2) !important; color: var(--mfx-muted) !important; font-size: 12px; font-weight: 600;
+    }
+    #budgets-plan table tr.total th, #budgets-plan table tr.total td {
+      background: var(--mfx-accent-soft) !important; color: var(--mfx-text) !important; font-weight: 700 !important;
+    }
+    #budgets-plan table tr.large_category th {
+      background: transparent !important; color: var(--mfx-text) !important; font-weight: 500;
     }
     .heading-normal {
       display: flex; align-items: center; gap: 10px; border: 0 !important;
@@ -2571,7 +2598,8 @@
       .mfx-top-nav-wrap::-webkit-scrollbar { display: none; }
       .mfx-top-pop { display: none !important; }
       .container-large, .header-inner-container { padding-left: 14px; padding-right: 14px; }
-      .container-large #main-container { padding: 16px 14px; }
+      #wrap #main-container { padding: 16px 14px; }
+      #wrap :not(.container-large) > #main-container, #wrap > #main-container { width: calc(100% - 28px) !important; }
       #mfx-summary { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
       body:has(#home) #js-content-body { grid-template-columns: minmax(0, 1fr); }
       body:has(#home) :where(section#user-info, section.accounts, #js-mf-main-content > div > :not(.modal, .modal-backdrop, .clearfix, .clear, script, style, link, input)) {
