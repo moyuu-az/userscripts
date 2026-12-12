@@ -829,3 +829,32 @@ test('formatPeriodLabel: 1 日〜月末の同月範囲は「YYYY年M月」、途
   assert.equal(formatPeriodLabel(''), '');
   assert.equal(formatPeriodLabel(null), '');
 });
+
+test('styleChart: 棒グラフのツールチップ色は隙間用の枠線色ではなく棒の塗り色を使い、バランスシートは太めの棒と交差ホバーにする', (t) => {
+  chartEnv(t);
+  const bsChart = {
+    config: {
+      type: 'bar',
+      options: { scales: { x: { stacked: true }, y: { stacked: true, title: { display: true, text: '金額 (万円)' } } } },
+      data: {
+        labels: ['2026/12/12'],
+        datasets: [
+          { label: '債務超過', stack: 'left', data: [100], backgroundColor: '#ffde00' },
+          { label: '資産', stack: 'left', data: [300], backgroundColor: '#559923' },
+          { label: '負債', stack: 'right', data: [400], backgroundColor: '#f19286' },
+        ],
+      },
+    },
+  };
+  styleChart(bsChart);
+  const { options, data } = bsChart.config;
+  // 棒グラフのツールチップ色が白 (#fff) にならず元の塗り色を返す
+  assert.deepEqual(options.plugins.tooltip.callbacks.labelColor({ dataset: data.datasets[1] }), {
+    borderColor: 'rgba(85, 153, 35, 1)',
+    backgroundColor: 'rgba(85, 153, 35, 1)',
+  });
+  // バランスシート（1 ラベル）は太めの棒 + 交差時のみツールチップ + 単位重複タイトル非表示
+  assert.equal(data.datasets[0].maxBarThickness, 120);
+  assert.deepEqual(options.interaction, { mode: 'nearest', intersect: true });
+  assert.equal(options.scales.y.title.display, false);
+});
