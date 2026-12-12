@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         MoneyForward ME Tweaks
 // @namespace    https://github.com/moyuu-az/userscripts
-// @version      1.0.0
-// @description  Money Forward ME をモダンなデザインと画面構成に刷新し、折りたたみサイドバー・コマンドパレット・高機能な入出金フィルタ・ダークモード・グラフ改善を提供する
+// @version      2.0.0
+// @description  Money Forward ME をフローティンググラス・サイドバー、スポットライト KPI、キャッシュフローバー、カテゴリ色分け、円形リビール切替、スライドピル、コマンドパレットを備えた次世代モダン UI へ全面刷新する
 // @match        https://moneyforward.com/*
 // @grant        none
 // @run-at       document-start
@@ -17,6 +17,7 @@
   const CAL_KEY = 'mfx-calendar-open';
   const SIDEBAR_KEY = 'mfx-sidebar-collapsed';
   const THEME_LABELS = { auto: '自動', light: 'ライト', dark: 'ダーク' };
+  const THEME_ORDER = ['light', 'dark', 'auto'];
 
   // 入出金ページのフィルタ状態（画面を開いている間保持する）
   const cfState = {
@@ -55,6 +56,13 @@
 
   function nextThemePref(pref) {
     return { auto: 'light', light: 'dark', dark: 'auto' }[pref] ?? 'auto';
+  }
+
+  // 円形リビール切替で画面の四隅まで確実に覆う半径を求める
+  function revealRadius(x, y, width, height) {
+    const dx = Math.max(x, width - x);
+    const dy = Math.max(y, height - y);
+    return Math.ceil(Math.hypot(dx, dy));
   }
 
   // --- ダークモード用の色の判定 ---
@@ -120,7 +128,7 @@
     );
   }
 
-  // --- 金額・集計・フィルタの純粋関数 ---
+  // --- 金額・集計・カテゴリ色・フィルタの純粋関数 ---
 
   // 月次収支の「1,234円」とカレンダーの「-1,234」の両方を読む
   function parseAmount(text) {
@@ -145,6 +153,51 @@
   function savingsRate(income, balance) {
     if (!Number.isFinite(income) || !Number.isFinite(balance) || income <= 0) return null;
     return Math.round((balance / income) * 1000) / 10 || 0;
+  }
+
+  // 今月の収入・支出からキャッシュフローバーの比率（%）を計算する
+  function cashflowBreakdown(income, expense) {
+    if (!Number.isFinite(income) || !Number.isFinite(expense) || income <= 0) return null;
+    const spend = Math.abs(expense);
+    if (spend <= income) {
+      const spendPct = Math.round((spend / income) * 1000) / 10;
+      const savePct = Math.round((100 - spendPct) * 10) / 10;
+      return { spendPct, savePct, overPct: 0, status: 'surplus' };
+    }
+    const basePct = Math.round((income / spend) * 1000) / 10;
+    const overPct = Math.round((100 - basePct) * 10) / 10;
+    return { spendPct: basePct, savePct: 0, overPct, status: 'deficit' };
+  }
+
+  // 大項目名から視覚識別用のカラートーンを返す（流し読みでカテゴリを把握しやすくする）
+  const CATEGORY_TONES = [
+    ['未分類', 'warn'],
+    ['収入', 'income'],
+    ['振替', 'slate'],
+    ['現金・カード', 'slate'],
+    ['食費', 'coral'],
+    ['日用品', 'teal'],
+    ['交際費', 'pink'],
+    ['趣味・娯楽', 'violet'],
+    ['衣服・美容', 'violet'],
+    ['教養・教育', 'violet'],
+    ['交通費', 'sky'],
+    ['自動車', 'sky'],
+    ['水道・光熱費', 'indigo'],
+    ['通信費', 'indigo'],
+    ['住宅', 'indigo'],
+    ['健康・医療', 'emerald'],
+    ['保険', 'emerald'],
+    ['税・社会保障', 'emerald'],
+  ];
+
+  function categoryTone(name) {
+    const label = String(name ?? '').trim();
+    if (!label) return 'neutral';
+    for (const [key, tone] of CATEGORY_TONES) {
+      if (label === key || label.includes(key)) return tone;
+    }
+    return 'neutral';
   }
 
   // 選択肢は件数の多い順。よく使う口座・カテゴリほど上に来る
@@ -233,6 +286,48 @@
     return select.value;
   }
 
+  // カード上のマウス追従スポットライト（タッチ操作は除外し、rAF で 1 フレーム 1 回に間引く）
+  function attachSpotlight(container, selector) {
+    if (!container || container.dataset.mfxSpotBound) return;
+    container.dataset.mfxSpotBound = '1';
+    let pending = null;
+    let rafId = 0;
+    container.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch' || reducedMotion()) return;
+      const card = e.target.closest?.(selector);
+      if (!card || !container.contains(card)) return;
+      pending = { card, x: e.clientX, y: e.clientY };
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!pending) return;
+        const { card: target, x, y } = pending;
+        pending = null;
+        const r = target.getBoundingClientRect();
+        target.style.setProperty('--mfx-mx', `${Math.round(x - r.left)}px`);
+        target.style.setProperty('--mfx-my', `${Math.round(y - r.top)}px`);
+      });
+    }, { passive: true });
+  }
+
+  // チップ群のスライドインジケーター（rAF で DOM 書き込みと分離し、初回配置後にだけアニメーションを有効化する）
+  let gliderRaf = 0;
+  function scheduleChipGlider(chips) {
+    if (!chips || gliderRaf) return;
+    gliderRaf = requestAnimationFrame(() => {
+      gliderRaf = 0;
+      const glider = chips.querySelector('.mfx-chip-glider');
+      const active = chips.querySelector('.mfx-chip.is-active');
+      if (!glider || !active) return;
+      glider.style.width = `${active.offsetWidth}px`;
+      glider.style.transform = `translateX(${active.offsetLeft}px)`;
+      glider.style.opacity = '1';
+      if (!chips.classList.contains('is-ready')) {
+        requestAnimationFrame(() => chips.classList.add('is-ready'));
+      }
+    });
+  }
+
   // 入出金ページの統合フィルタ＆アクションバーを構築する
   function ensureFilterToolbar() {
     const table = document.querySelector('#cf-detail-table');
@@ -306,7 +401,7 @@
 
     topRow.append(searchWrap, catSelect, instSelect, resetBtn);
 
-    // 下段: クイックフィルタチップ + 振替除外 + リアルタイム集計
+    // 下段: スライドインジケーター付きセグメントチップ + 振替除外 + リアルタイム集計
     const bottomRow = document.createElement('div');
     bottomRow.className = 'mfx-toolbar-bottom';
 
@@ -314,6 +409,11 @@
     chips.className = 'mfx-chips';
     chips.setAttribute('role', 'group');
     chips.setAttribute('aria-label', '取引種別で絞り込む');
+
+    const glider = document.createElement('span');
+    glider.className = 'mfx-chip-glider';
+    glider.setAttribute('aria-hidden', 'true');
+    chips.append(glider);
 
     const chipDefs = [
       { kind: 'all', label: 'すべて' },
@@ -347,9 +447,9 @@
     const transferBtn = document.createElement('button');
     transferBtn.type = 'button';
     transferBtn.id = 'mfx-hide-transfer';
-    transferBtn.className = 'mfx-chip mfx-chip-toggle';
+    transferBtn.className = 'mfx-toggle-pill';
     transferBtn.setAttribute('aria-pressed', String(cfState.hideTransfer));
-    transferBtn.textContent = '振替を隠す';
+    transferBtn.innerHTML = `<span class="mfx-toggle-dot" aria-hidden="true"></span><span>振替を隠す</span>`;
     transferBtn.addEventListener('click', () => {
       cfState.hideTransfer = !cfState.hideTransfer;
       applyFilterOnly();
@@ -363,6 +463,10 @@
     bottomRow.append(chips, transferBtn, summary);
     toolbar.append(topRow, bottomRow);
     table.before(toolbar);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => scheduleChipGlider(chips)).observe(chips);
+    }
     return toolbar;
   }
 
@@ -399,13 +503,15 @@
     const cached = rowCache.get(tr);
     if (cached && cached.instIdx === instIdx) return cached;
     const text = rowText(tr);
-    const category = cellText(tr.querySelector('td.lctg'));
+    const lctgCell = tr.querySelector('td.lctg');
+    const category = cellText(lctgCell);
     const institution = instIdx >= 0 ? cellText(tr.cells[instIdx]) : '';
     const amount = parseRowAmount(cellText(tr.querySelector('td.amount')));
     const isUncategorized = category === '未分類';
     const isTransfer = text.includes('(振替)') || tr.classList.contains('transfer');
     const isExcluded = tr.classList.contains('mf-grayout');
-    const entry = { tr, instIdx, text, category, institution, amount, isUncategorized, isTransfer, isExcluded };
+    const tone = categoryTone(category);
+    const entry = { tr, lctgCell, instIdx, text, category, institution, amount, isUncategorized, isTransfer, isExcluded, tone };
     rowCache.set(tr, entry);
     return entry;
   }
@@ -448,6 +554,14 @@
       if (r.isUncategorized) uncatCount++;
       r.tr.classList.toggle('mfx-uncategorized', r.isUncategorized);
       r.tr.classList.toggle('mfx-transfer-row', r.isTransfer);
+      r.tr.classList.toggle('mfx-major-spend', !r.isTransfer && !r.isExcluded && r.amount !== null && r.amount <= -10000);
+      if (r.lctgCell) {
+        if (r.category) {
+          if (r.lctgCell.dataset.mfxTone !== r.tone) r.lctgCell.dataset.mfxTone = r.tone;
+        } else if ('mfxTone' in r.lctgCell.dataset) {
+          delete r.lctgCell.dataset.mfxTone;
+        }
+      }
       const hit = matchesRowFilters(r, filters);
       r.tr.classList.toggle('mfx-hidden', !hit);
       if (hit) visibleRows.push(r);
@@ -469,6 +583,7 @@
     if (clearBtn) clearBtn.hidden = !hasQuery;
     if (kbdHint) kbdHint.hidden = hasQuery;
 
+    const chips = toolbar.querySelector('.mfx-chips');
     toolbar.querySelectorAll('.mfx-chip[data-kind]').forEach((btn) => {
       const active = btn.dataset.kind === cfState.kind;
       btn.classList.toggle('is-active', active);
@@ -479,6 +594,11 @@
     if (badge) {
       badge.hidden = uncatCount === 0;
       setText(badge, String(uncatCount));
+    }
+    const gliderKey = `${cfState.kind}:${uncatCount}`;
+    if (chips && chips.dataset.mfxGliderKey !== gliderKey) {
+      chips.dataset.mfxGliderKey = gliderKey;
+      scheduleChipGlider(chips);
     }
 
     const transferBtn = toolbar.querySelector('#mfx-hide-transfer');
@@ -539,25 +659,28 @@
       if (el.dataset.mfxTarget !== text) return; // 途中で月が変わった
       // rAF に渡る時刻はフレームの始まり（vsync）なので、読み込み直後の refresh など rAF の外から呼ぶと start より前になることがある。
       // 負のまま計算すると元の値の外に飛ぶ（0 から増やすときに一瞬マイナスが出る）
-      const t = Math.min(Math.max((now - start) / 600, 0), 1);
+      const t = Math.min(Math.max((now - start) / 650, 0), 1);
       setText(el, t === 1 ? text : formatAmount(from + (to - from) * (1 - (1 - t) ** 3)));
       if (t < 1) requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
   }
 
-  // 月次収支の表（当月収入・支出・収支）をモダンな KPI カードにする。月を切り替えると MF が表を差し替えるので毎回読み直す
+  // 月次収支の表（当月収入・支出・収支）をスポットライト KPI カード＋キャッシュフローバーにする
   function renderSummary() {
     const source = document.querySelector('#monthly_total_table_kakeibo');
     const calendar = document.querySelector('#kakeibo .mf-col-custom-body');
     if (!source || !calendar) return;
     document.documentElement.classList.add('mfx-cf');
 
-    let summary = document.querySelector('#mfx-summary');
-    if (!summary) {
-      summary = document.createElement('div');
+    let wrap = document.querySelector('#mfx-kpi-shell');
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = 'mfx-kpi-shell';
+      wrap.className = 'mfx-kpi-shell mfx-own';
+
+      const summary = document.createElement('div');
       summary.id = 'mfx-summary';
-      summary.className = 'mfx-own';
       const kinds = [
         { cls: 'is-income', iconPath: ICONS.arrowUpRight },
         { cls: 'is-expense', iconPath: ICONS.arrowDownRight },
@@ -578,7 +701,6 @@
 
       const actions = document.createElement('div');
       actions.className = 'mfx-summary-actions';
-
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.id = 'mfx-cal-toggle';
@@ -586,7 +708,24 @@
       actions.append(toggle);
       summary.append(actions);
 
-      calendar.before(summary);
+      const flow = document.createElement('div');
+      flow.id = 'mfx-cf-flow';
+      flow.className = 'mfx-cf-flow';
+      flow.hidden = true;
+      flow.innerHTML =
+        `<div class="mfx-cf-flow-meta">`
+        + `<span class="mfx-cf-flow-left"></span>`
+        + `<span class="mfx-cf-flow-right"></span>`
+        + `</div>`
+        + `<div class="mfx-cf-flow-track" aria-hidden="true">`
+        + `<span class="mfx-cf-flow-seg is-spend"></span>`
+        + `<span class="mfx-cf-flow-seg is-save"></span>`
+        + `<span class="mfx-cf-flow-seg is-over"></span>`
+        + `</div>`;
+
+      wrap.append(summary, flow);
+      calendar.before(wrap);
+      attachSpotlight(summary, '.mfx-stat');
       setCalendarOpen(readStorage(CAL_KEY) === '1');
     }
 
@@ -595,7 +734,7 @@
     const values = [0, 1, 2].map((i) => parseAmount(cells[i * 2]?.textContent.trim() ?? ''));
     const [incomeVal, expenseVal, balanceVal] = values;
 
-    summary.querySelectorAll('.mfx-stat').forEach((stat, i) => {
+    wrap.querySelectorAll('.mfx-stat').forEach((stat, i) => {
       const cell = cells[i * 2];
       const labelEl = stat.querySelector('.mfx-stat-label');
       const valueEl = stat.querySelector('.mfx-stat-value');
@@ -604,7 +743,13 @@
       countUp(valueEl, cell?.textContent.trim() ?? '');
       valueEl.className = `mfx-stat-value ${cell?.className ?? ''}`;
 
-      if (i === 1 && incomeVal > 0 && expenseVal !== null) {
+      if (i === 0 && incomeVal > 0) {
+        const html = `<span class="mfx-stat-meta">今月の総インフロー</span>`;
+        if (subEl.dataset.mfxHtml !== html) {
+          subEl.dataset.mfxHtml = html;
+          subEl.innerHTML = html;
+        }
+      } else if (i === 1 && incomeVal > 0 && expenseVal !== null) {
         const spendPct = Math.min(100, Math.round((Math.abs(expenseVal) / incomeVal) * 100));
         const rawPct = Math.round((Math.abs(expenseVal) / incomeVal) * 1000) / 10;
         const html = `<span class="mfx-stat-meta">収入比 ${rawPct}%</span><span class="mfx-stat-meter"><span class="mfx-stat-meter-fill" style="width:${spendPct}%"></span></span>`;
@@ -626,6 +771,35 @@
         subEl.innerHTML = '';
       }
     });
+
+    // キャッシュフロー・ビジュアルバーを更新
+    const flow = wrap.querySelector('#mfx-cf-flow');
+    const breakdown = cashflowBreakdown(incomeVal, expenseVal);
+    if (!flow) return;
+    if (!breakdown) {
+      flow.hidden = true;
+      return;
+    }
+    flow.hidden = false;
+    const left = flow.querySelector('.mfx-cf-flow-left');
+    const right = flow.querySelector('.mfx-cf-flow-right');
+    const segSpend = flow.querySelector('.mfx-cf-flow-seg.is-spend');
+    const segSave = flow.querySelector('.mfx-cf-flow-seg.is-save');
+    const segOver = flow.querySelector('.mfx-cf-flow-seg.is-over');
+    if (breakdown.status === 'surplus') {
+      setText(left, `支出 ${breakdown.spendPct}%`);
+      setText(right, `貯蓄余力 ${breakdown.savePct}%`);
+    } else {
+      const ratio = Math.round((Math.abs(expenseVal) / incomeVal) * 1000) / 10;
+      setText(left, `収入内支出`);
+      setText(right, `超過（収入比 ${ratio}%）`);
+    }
+    segSpend.hidden = breakdown.spendPct <= 0;
+    segSave.hidden = breakdown.savePct <= 0;
+    segOver.hidden = breakdown.overPct <= 0;
+    segSpend.style.width = `${breakdown.spendPct}%`;
+    segSave.style.width = `${breakdown.savePct}%`;
+    segOver.style.width = `${breakdown.overPct}%`;
   }
 
   // 日ごとの支出をマスの下端の棒の長さにする（月で最も多い日が 1）。平方根で縮め、家賃のような 1 日だけ大きい支出で
@@ -683,11 +857,17 @@
     updateToolbarUI(result);
   }
 
+  function enhanceHomeCards() {
+    const body = document.querySelector('#home #js-content-body') ?? (document.querySelector('#home') ? document.querySelector('#js-content-body') : null);
+    if (body) attachSpotlight(body, '.home-col-assets #user-info, .home-col-assets section.accounts, #js-mf-main-content > div > *');
+  }
+
   function refresh() {
     hookCharts();
     paintShareBars();
     renderSummary();
     applyFilterOnly();
+    enhanceHomeCards();
     if (document.documentElement.classList.contains('mfx-cal-open')) paintSpendBars();
   }
 
@@ -783,6 +963,26 @@
     return `rgba(${lift(c.r)}, ${lift(c.g)}, ${lift(c.b)}, ${alpha})`;
   }
 
+  // エリアチャート用の上から下へ透ける縦グラデーションを作る（凡例など本体外や積み上げ下層の視認性も保つ）
+  function areaGradient(base, dark, stacked = false) {
+    if (!parseColor(base)) return base;
+    const fallback = seriesColor(base, dark, stacked ? (dark ? 0.28 : 0.24) : 0.24);
+    const solid = seriesColor(base, dark, 1);
+    return (ctx) => {
+      if (ctx?.type && ctx.type !== 'dataset') return solid;
+      const chart = ctx?.chart;
+      const area = chart?.chartArea;
+      const canvasCtx = chart?.ctx;
+      if (!area || !Number.isFinite(area.top) || !Number.isFinite(area.bottom) || area.bottom <= area.top || typeof canvasCtx?.createLinearGradient !== 'function') {
+        return fallback;
+      }
+      const grad = canvasCtx.createLinearGradient(0, area.top, 0, area.bottom);
+      grad.addColorStop(0, seriesColor(base, dark, dark ? 0.36 : 0.30));
+      grad.addColorStop(1, seriesColor(base, dark, stacked ? (dark ? 0.20 : 0.16) : 0.04));
+      return grad;
+    };
+  }
+
   // 積み上げの棒で、その系列が一番上（見えている値のうち最後）かどうか。角を丸めるのは一番上の端だけにする
   function isStackTop(datasets, datasetIndex, index, isVisible = () => true) {
     const stack = datasets[datasetIndex].stack ?? '';
@@ -829,6 +1029,16 @@
     if (typeof tip.callbacks.label !== 'function') {
       tip.callbacks.label = (item) => ` ${round ? item.label : item.dataset.label}: ${formatAmount(Number(item.raw) || 0)}`;
     }
+    if (!round && typeof tip.callbacks.labelColor !== 'function') {
+      tip.callbacks.labelColor = (item) => {
+        const c = typeof item.dataset?.borderColor === 'string'
+          ? item.dataset.borderColor
+          : typeof item.dataset?.backgroundColor === 'string'
+            ? item.dataset.backgroundColor
+            : t.accent ?? t.text;
+        return { borderColor: c, backgroundColor: c };
+      };
+    }
     const legend = (plugins.legend ??= {});
     legend.labels = { ...legend.labels, color: t.text, usePointStyle: true, pointStyle: 'rectRounded', boxWidth: 8, boxHeight: 8, padding: 14 };
     // MF の legendBorderBox は凡例を白い箱で囲む。ダークで白く浮き、ライトでも罫線が増えるだけなので外す
@@ -836,7 +1046,7 @@
 
     if (round) {
       // 2 重の円（収支内訳: 外が中項目、内が大項目）は輪を細くしすぎないよう穴を小さめにする
-      o.cutout = data.datasets.length > 1 ? '42%' : '64%';
+      o.cutout = data.datasets.length > 1 ? '42%' : '66%';
       // MF の円グラフは扇形の中に割合を白字で書くが、ドーナツの細い輪には収まらない。値はツールチップと横の表で読める
       if (plugins.pieDataLabels) plugins.pieDataLabels.enabled = false;
       // MF の centerText（穴の文字）は今の画面では使われていないが、指定されると合計の文字と重なる
@@ -874,12 +1084,12 @@
       if (ds.mfxNet) {
         Object.assign(ds, {
           // 曲線にすると点と点のあいだで実際にない値まで膨らむので、収支は直線でつなぐ
-          borderColor: t.text, backgroundColor: t.text, borderWidth: 2, tension: 0,
-          pointRadius: 3, pointHoverRadius: 5, pointBorderColor: t.surface, pointBorderWidth: 2,
+          borderColor: t.text, backgroundColor: t.text, borderWidth: 2.2, tension: 0,
+          pointRadius: 3.5, pointHoverRadius: 6, pointBorderColor: t.surface, pointBorderWidth: 2,
         });
         return;
       }
-      ds.mfxBg ??= ds.backgroundColor;
+      ds.mfxBg ??= ds.backgroundColor ?? ds.borderColor;
       // ホームの収入・支出の 2 本は旧 Highcharts の既定色のままなので、画面の収入（青）・支出（赤）の色にそろえる
       const base = !pair ? ds.mfxBg : ds.label === '収入' ? t.plus : ds.label === '支出' ? t.minus : ds.mfxBg;
       const type = ds.type ?? chart.config.type;
@@ -888,21 +1098,23 @@
         delete ds.cutout;
         Object.assign(ds, {
           backgroundColor: Array.isArray(base) ? base.map((c) => seriesColor(c, t.dark)) : seriesColor(base, t.dark),
-          borderColor: t.surface, hoverBorderColor: t.surface, borderWidth: 2, borderRadius: 5, hoverOffset: 6,
+          borderColor: t.surface, hoverBorderColor: t.surface, borderWidth: 2.5, borderRadius: 6, hoverOffset: 8,
         });
       } else if (type === 'line') {
+        const stackedArea = !!(ds.fill && o.scales?.y?.stacked);
         // 積み上げの面は MF の指定（fill: true）だと全層が 0 から塗られ、半透明の色が重なって濁る。下の層との間だけを塗る
-        if (ds.fill && o.scales?.y?.stacked) ds.fill = di === 0 ? 'origin' : '-1';
+        if (stackedArea) ds.fill = di === 0 ? 'origin' : '-1';
         Object.assign(ds, {
-          borderColor: seriesColor(base, t.dark), backgroundColor: seriesColor(base, t.dark, ds.fill ? 0.24 : 0),
-          borderWidth: 2, cubicInterpolationMode: 'monotone', pointRadius: 0, pointHoverRadius: 5,
+          borderColor: seriesColor(base, t.dark),
+          backgroundColor: ds.fill ? areaGradient(base, t.dark, stackedArea) : seriesColor(base, t.dark, 0),
+          borderWidth: 2.2, cubicInterpolationMode: 'monotone', pointRadius: 0, pointHoverRadius: 5.5,
           pointHoverBorderColor: t.surface, pointHoverBorderWidth: 2, pointHoverBackgroundColor: seriesColor(base, t.dark),
         });
       } else if (type === 'bar') {
         const stacked = !!o.scales?.x?.stacked || !!o.scales?.y?.stacked;
         Object.assign(ds, {
-          backgroundColor: seriesColor(base, t.dark), maxBarThickness: 26, borderSkipped: 'start',
-          borderRadius: (ctx) => (isStackTop(ctx.chart.data.datasets, di, ctx.dataIndex, (j) => ctx.chart.isDatasetVisible(j)) ? 5 : 0),
+          backgroundColor: seriesColor(base, t.dark), maxBarThickness: 28, borderSkipped: 'start',
+          borderRadius: (ctx) => (isStackTop(ctx.chart.data.datasets, di, ctx.dataIndex, (j) => ctx.chart.isDatasetVisible(j)) ? 6 : 0),
           // 積み上げの境目に地の色で 2px の隙間を入れる（枠線を描くと色の付いた線が増えて見づらい）
           borderColor: t.surface, borderWidth: stacked ? { top: 2, right: 0, bottom: 0, left: 0 } : 0,
         });
@@ -1084,12 +1296,21 @@
     arrowUpRight: 'M7 17 17 7M9 7h8v8',
     arrowDownRight: 'M7 7 17 17M17 9v8H9',
     wallet: 'M3 7a2 2 0 0 1 2-2h14v14H5a2 2 0 0 1-2-2V7zM16 12h4',
-    command: 'M7 7a2 2 0 1 1 2-2v14a2 2 0 1 1-2-2h10a2 2 0 1 1-2 2V5a2 2 0 1 1 2 2H7z',
     spark: 'M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2z',
   };
 
   function icon(path) {
     return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+  }
+
+  function brandEmblem() {
+    return '<svg class="mfx-brand-svg" viewBox="0 0 32 32" fill="none" aria-hidden="true">'
+      + '<defs><linearGradient id="mfx-brand-g" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">'
+      + '<stop offset="0%" stop-color="#ea580c"/><stop offset="100%" stop-color="#f97316"/>'
+      + '</linearGradient></defs>'
+      + '<rect width="32" height="32" rx="10" fill="url(#mfx-brand-g)"/>'
+      + '<path d="M8.5 21.5V11l4.2 5.4L17 11v10.5M20 12h4.5M20 16.5h3.5M20 12v9.5" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+      + '</svg>';
   }
 
   function iconFor(href) {
@@ -1098,7 +1319,7 @@
     return ICONS[key] ?? ICONS['/related_services'];
   }
 
-  // --- サイドバー & トップバー ---
+  // --- フローティング・サイドバー & トップバー ---
 
   let navCommands = [];
   let sidebarResizeTimer = 0;
@@ -1117,21 +1338,44 @@
       btn.setAttribute('aria-label', collapsed ? 'サイドバーを広げる' : 'サイドバーを折りたたむ');
     }
     if (silent) return;
-    // サイドバー幅の transition（0.22s）完了後に Chart.js / FullCalendar の幅を再計算させる
+    // サイドバー幅の transition（0.28s）完了後に Chart.js / FullCalendar の幅を再計算させる
     clearTimeout(sidebarResizeTimer);
     if (reducedMotion()) window.dispatchEvent(new Event('resize'));
-    else sidebarResizeTimer = setTimeout(() => window.dispatchEvent(new Event('resize')), 240);
+    else sidebarResizeTimer = setTimeout(() => window.dispatchEvent(new Event('resize')), 300);
   }
 
-  function setThemePref(pref) {
+  // クリック座標から円形リビールでテーマを切り替える（実際に明暗が変わるときだけ発動する）
+  function setThemePref(pref, originEl = null) {
+    const prevTheme = document.documentElement.dataset.mfxTheme;
+    const nextTheme = resolveTheme(pref, darkQuery.matches);
     themePref = pref;
     writeStorage(THEME_KEY, pref);
-    // 色を CSS の transition で変えると、darkify が切り替え途中の色を読んで判定を誤るので、画面全体のクロスフェードにする
-    if (document.startViewTransition && !reducedMotion()) document.startViewTransition(applyTheme);
-    else applyTheme();
+    if (prevTheme === nextTheme || !document.startViewTransition || reducedMotion()) return applyTheme();
+
+    let x = window.innerWidth / 2;
+    let y = window.innerHeight / 2;
+    if (originEl && typeof originEl.getBoundingClientRect === 'function') {
+      const r = originEl.getBoundingClientRect();
+      if (r.width > 0 || r.height > 0) {
+        x = r.left + r.width / 2;
+        y = r.top + r.height / 2;
+      }
+    }
+    const radius = revealRadius(x, y, window.innerWidth, window.innerHeight);
+    document.documentElement.classList.add('mfx-vt-reveal');
+    const transition = document.startViewTransition(applyTheme);
+    transition.ready.then(() => {
+      document.documentElement.animate(
+        { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${radius}px at ${x}px ${y}px)`] },
+        { duration: 480, easing: 'cubic-bezier(.22, 1, .36, 1)', pseudoElement: '::view-transition-new(root)' },
+      );
+    }).catch(() => {});
+    transition.finished.finally(() => {
+      document.documentElement.classList.remove('mfx-vt-reveal');
+    });
   }
 
-  // MF の上部メニュー（.global-menu）から項目を読み、左のサイドバーと現在ページのタイトルを組み立てる
+  // MF の上部メニュー（.global-menu）から項目を読み、左のフローティング・グラスサイドバーを組み立てる
   function buildSidebar() {
     const items = document.querySelectorAll('.global-menu > ul > li');
     if (!items.length || document.querySelector('#mfx-sidebar')) return;
@@ -1154,20 +1398,7 @@
     brand.href = '/';
     brand.title = 'Money Forward ME ホーム';
     brand.setAttribute('aria-label', 'Money Forward ME ホーム');
-    const logo = document.querySelector('h1.logo img');
-    if (logo) brand.append(logo.cloneNode());
-    else {
-      const brandText = document.createElement('span');
-      brandText.className = 'mfx-brand-text';
-      brandText.textContent = 'Money Forward ME';
-      brand.append(brandText);
-    }
-
-    const mark = document.createElement('span');
-    mark.className = 'mfx-brand-mark';
-    mark.textContent = 'MF';
-    mark.setAttribute('aria-hidden', 'true');
-    brand.append(mark);
+    brand.innerHTML = `${brandEmblem()}<span class="mfx-brand-wordmark mfx-nav-label">Money Forward <strong>ME</strong></span>`;
 
     const collapseBtn = document.createElement('button');
     collapseBtn.type = 'button';
@@ -1260,7 +1491,7 @@
     }
     nav.append(list);
 
-    // フッター: 3択テーマセグメントコントロール + 折りたたみ時サイクルボタン
+    // フッター: スライドピル付き 3 択テーマセグメントコントロール + 折りたたみ時サイクルボタン
     const foot = document.createElement('div');
     foot.className = 'mfx-sidebar-foot';
 
@@ -1280,7 +1511,7 @@
       b.dataset.themePref = opt.value;
       b.title = `テーマ: ${opt.label}`;
       b.innerHTML = `${icon(opt.iconPath)}<span>${opt.label}</span>`;
-      b.addEventListener('click', () => setThemePref(opt.value));
+      b.addEventListener('click', () => setThemePref(opt.value, b));
       seg.append(b);
     }
 
@@ -1288,7 +1519,7 @@
     cycleBtn.type = 'button';
     cycleBtn.id = 'mfx-theme-toggle';
     cycleBtn.className = 'mfx-theme-cycle';
-    cycleBtn.addEventListener('click', () => setThemePref(nextThemePref(readThemePref())));
+    cycleBtn.addEventListener('click', () => setThemePref(nextThemePref(readThemePref()), cycleBtn));
 
     foot.append(seg, cycleBtn);
     nav.append(foot);
@@ -1583,6 +1814,11 @@
       toggle.innerHTML = `${icon(iconPath)}<span class="mfx-nav-label">テーマ: ${label}</span>`;
       toggle.title = `テーマ: ${label}（クリックで切替）`;
     }
+    const seg = document.querySelector('.mfx-theme-seg');
+    if (seg) {
+      const idx = Math.max(0, THEME_ORDER.indexOf(pref));
+      seg.style.setProperty('--mfx-seg-idx', String(idx));
+    }
     document.querySelectorAll('.mfx-theme-opt').forEach((btn) => {
       const active = btn.dataset.themePref === pref;
       btn.classList.toggle('is-active', active);
@@ -1600,18 +1836,24 @@
 
   const STYLE = `
     :root {
-      --mfx-sidebar-w: 248px;
-      --mfx-bg: #f5f6f9;
+      --mfx-rail-gap: 12px;
+      --mfx-sidebar-w: 252px;
+      --mfx-shell-offset: calc(var(--mfx-sidebar-w) + var(--mfx-rail-gap) * 2);
+      --mfx-bg: #f3f4f8;
+      --mfx-bg-glow-1: rgba(249, 115, 22, .08);
+      --mfx-bg-glow-2: rgba(59, 130, 246, .07);
+      --mfx-glass: rgba(255, 255, 255, .82);
       --mfx-surface: #ffffff;
-      --mfx-surface-2: #f8f9fc;
-      --mfx-hover: #eff2f7;
-      --mfx-border: rgba(15, 23, 42, .09);
-      --mfx-border-strong: rgba(15, 23, 42, .16);
-      --mfx-text: #111827;
-      /* muted は hover 背景の上でも 4.5:1 を保つ濃さ。accent は白文字・淡い背景の上の文字には明るすぎるので、文字用に accent-text を分ける */
-      --mfx-muted: #5b6474;
-      --mfx-accent: #f26b1d;
-      --mfx-accent-soft: #fff2e8;
+      --mfx-surface-2: #f7f8fc;
+      --mfx-hover: #eef1f7;
+      --mfx-border: rgba(15, 23, 42, .08);
+      --mfx-border-strong: rgba(15, 23, 42, .15);
+      --mfx-inner-hi: inset 0 1px 0 rgba(255, 255, 255, .85);
+      --mfx-text: #0f172a;
+      /* muted は hover 背景の上でも 4.5:1 を保つ濃さ。accent は文字用に accent-text を分ける */
+      --mfx-muted: #525d70;
+      --mfx-accent: #ea580c;
+      --mfx-accent-soft: rgba(234, 88, 12, .10);
       --mfx-accent-text: #c2410c;
       --mfx-on-accent: #ffffff;
       --mfx-plus: #1d4ed8;
@@ -1625,28 +1867,47 @@
       --mfx-warn-text: #92400e;
       --mfx-warn-badge-bg: #b45309;
       --mfx-warn-badge-fg: #ffffff;
-      --mfx-radius: 16px;
+      --mfx-spot: rgba(234, 88, 12, .09);
+      --mfx-radius: 20px;
+      --mfx-radius-md: 14px;
       --mfx-radius-sm: 10px;
-      --mfx-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px -6px rgba(15, 23, 42, .07);
-      --mfx-shadow-lg: 0 20px 50px -12px rgba(15, 23, 42, .22), 0 4px 12px rgba(15, 23, 42, .08);
-      --mfx-ring: 0 0 0 3px rgba(242, 107, 29, .24);
+      --mfx-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 12px 32px -10px rgba(15, 23, 42, .09);
+      --mfx-shadow-float: 0 4px 12px rgba(15, 23, 42, .05), 0 20px 44px -16px rgba(15, 23, 42, .12);
+      --mfx-shadow-lg: 0 24px 64px -16px rgba(15, 23, 42, .24), 0 4px 16px rgba(15, 23, 42, .08);
+      --mfx-ring: 0 0 0 3px rgba(234, 88, 12, .24);
+      /* カテゴリ色トークン */
+      --mfx-tone-coral: #e11d48;
+      --mfx-tone-teal: #0d9488;
+      --mfx-tone-pink: #db2777;
+      --mfx-tone-violet: #7c3aed;
+      --mfx-tone-sky: #0284c7;
+      --mfx-tone-indigo: #4f46e5;
+      --mfx-tone-emerald: #059669;
+      --mfx-tone-income: #1d4ed8;
+      --mfx-tone-slate: #64748b;
+      --mfx-tone-warn: #d97706;
+      --mfx-tone-neutral: #94a3b8;
     }
     html.mfx-sidebar-collapsed {
-      --mfx-sidebar-w: 68px;
+      --mfx-sidebar-w: 72px;
     }
     html[data-mfx-theme="dark"] {
       color-scheme: dark;
-      --mfx-bg: #0b0d12;
-      --mfx-surface: #131720;
-      --mfx-surface-2: #191f2c;
-      --mfx-hover: #212838;
-      --mfx-border: rgba(255, 255, 255, .09);
-      --mfx-border-strong: rgba(255, 255, 255, .16);
-      --mfx-text: #edf0f5;
-      --mfx-muted: #9aa4b6;
-      --mfx-accent: #ff8a3d;
-      --mfx-accent-soft: rgba(255, 138, 61, .14);
-      --mfx-accent-text: #ff9a57;
+      --mfx-bg: #07090e;
+      --mfx-bg-glow-1: rgba(249, 115, 22, .11);
+      --mfx-bg-glow-2: rgba(56, 189, 248, .08);
+      --mfx-glass: rgba(17, 21, 31, .78);
+      --mfx-surface: #111520;
+      --mfx-surface-2: #171d2b;
+      --mfx-hover: #1f2738;
+      --mfx-border: rgba(255, 255, 255, .08);
+      --mfx-border-strong: rgba(255, 255, 255, .15);
+      --mfx-inner-hi: inset 0 1px 0 rgba(255, 255, 255, .06);
+      --mfx-text: #f1f5f9;
+      --mfx-muted: #94a3b8;
+      --mfx-accent: #fb923c;
+      --mfx-accent-soft: rgba(251, 146, 60, .14);
+      --mfx-accent-text: #fdba74;
       --mfx-plus: #60a5fa;
       --mfx-plus-soft: rgba(96, 165, 250, .14);
       --mfx-minus: #fb7185;
@@ -1657,80 +1918,112 @@
       --mfx-warn: #f59e0b;
       --mfx-warn-text: #fbbf24;
       --mfx-warn-badge-bg: #f59e0b;
-      --mfx-warn-badge-fg: #0b0d12;
-      --mfx-shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 10px 28px -6px rgba(0, 0, 0, .45);
-      --mfx-shadow-lg: 0 24px 60px -12px rgba(0, 0, 0, .75), 0 0 0 1px rgba(255, 255, 255, .08);
-      --mfx-ring: 0 0 0 3px rgba(255, 138, 61, .28);
+      --mfx-warn-badge-fg: #07090e;
+      --mfx-spot: rgba(251, 146, 60, .13);
+      --mfx-shadow: 0 1px 2px rgba(0, 0, 0, .5), 0 14px 36px -10px rgba(0, 0, 0, .55);
+      --mfx-shadow-float: 0 8px 24px rgba(0, 0, 0, .45), 0 24px 52px -12px rgba(0, 0, 0, .65);
+      --mfx-shadow-lg: 0 28px 72px -16px rgba(0, 0, 0, .82), 0 0 0 1px rgba(255, 255, 255, .09);
+      --mfx-ring: 0 0 0 3px rgba(251, 146, 60, .28);
+      --mfx-tone-coral: #fb7185;
+      --mfx-tone-teal: #2dd4bf;
+      --mfx-tone-pink: #f472b6;
+      --mfx-tone-violet: #a78bfa;
+      --mfx-tone-sky: #38bdf8;
+      --mfx-tone-indigo: #818cf8;
+      --mfx-tone-emerald: #34d399;
+      --mfx-tone-income: #60a5fa;
+      --mfx-tone-slate: #94a3b8;
+      --mfx-tone-warn: #fbbf24;
+      --mfx-tone-neutral: #64748b;
     }
+
+    /* 円形リビール切替中だけ View Transition の既定クロスフェードを外す */
+    html.mfx-vt-reveal::view-transition-old(root), html.mfx-vt-reveal::view-transition-new(root) {
+      animation: none; mix-blend-mode: normal;
+    }
+    html.mfx-vt-reveal::view-transition-new(root) { z-index: 2; }
+    html.mfx-vt-reveal::view-transition-old(root) { z-index: 1; }
 
     body, input, select, textarea, button, .btn {
       font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", Meiryo, sans-serif !important;
     }
-    html, body { background: var(--mfx-bg) !important; }
-    body { color: var(--mfx-text); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+    html {
+      background-color: var(--mfx-bg) !important;
+      background-image:
+        radial-gradient(900px circle at 12% -10%, var(--mfx-bg-glow-1), transparent 55%),
+        radial-gradient(800px circle at 92% 4%, var(--mfx-bg-glow-2), transparent 55%) !important;
+      background-attachment: fixed !important;
+    }
+    body {
+      background: transparent !important;
+      color: var(--mfx-text); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+    }
     #wrap, footer, footer * { background-color: transparent !important; }
     a { color: var(--mfx-plus); }
     * { scrollbar-width: thin; scrollbar-color: var(--mfx-border-strong) transparent; }
 
-    /* サイドバー。上部メニューとロゴは隠し、右上の操作（グループ選択・お知らせ・ログアウト）だけを上に残す */
+    /* フローティング・アイランド・サイドバー */
     body:has(.global-menu) #wrap, body:has(.global-menu) > footer {
-      margin-left: var(--mfx-sidebar-w) !important;
+      margin-left: var(--mfx-shell-offset) !important;
     }
     .global-menu, #functions-menu-container, #header h1.logo { display: none !important; }
     #header-container {
       background: transparent !important; border: 0 !important; box-shadow: none !important;
-      margin-bottom: 4px !important;
+      margin-bottom: 6px !important;
     }
     .upper-contents {
       display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 12px 16px;
-      min-height: 56px; padding: 8px 0 4px;
+      min-height: 52px; padding: 10px 4px 6px;
     }
     .upper-contents::before, .upper-contents::after, .nav-tabs::before, .nav-tabs::after { display: none !important; }
     .mfx-page-crumb {
       margin-right: auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
-      display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700;
-      letter-spacing: -.01em; color: var(--mfx-text); white-space: nowrap;
+      display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 700;
+      letter-spacing: -.02em; color: var(--mfx-text); white-space: nowrap;
     }
     .mfx-crumb-parent { color: var(--mfx-muted); font-weight: 500; font-size: 13px; }
-    .mfx-crumb-sep { color: var(--mfx-muted); opacity: .5; font-size: 13px; }
+    .mfx-crumb-sep { color: var(--mfx-muted); opacity: .45; font-size: 13px; }
 
     #mfx-sidebar {
-      position: fixed; inset: 0 auto 0 0; width: var(--mfx-sidebar-w); z-index: 1030;
+      position: fixed; top: var(--mfx-rail-gap); bottom: var(--mfx-rail-gap); left: var(--mfx-rail-gap);
+      width: var(--mfx-sidebar-w); z-index: 1030;
       display: flex; flex-direction: column; box-sizing: border-box; padding: 14px 12px; overflow-y: auto; overflow-x: hidden;
-      background: var(--mfx-surface); border-right: 1px solid var(--mfx-border);
+      background: var(--mfx-glass); -webkit-backdrop-filter: blur(22px) saturate(165%); backdrop-filter: blur(22px) saturate(165%);
+      border: 1px solid var(--mfx-border); border-radius: 22px;
+      box-shadow: var(--mfx-shadow-float), var(--mfx-inner-hi);
     }
     .mfx-sidebar-head {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
-      padding: 2px 4px 14px; min-height: 36px;
+      padding: 2px 2px 14px; min-height: 36px;
     }
     .mfx-brand {
-      display: flex; align-items: center; min-width: 0; text-decoration: none !important;
-      padding-left: 6px;
+      display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; text-decoration: none !important;
+      color: var(--mfx-text) !important; padding-left: 2px;
     }
-    .mfx-brand img { width: 150px; height: auto; display: block; }
-    html[data-mfx-theme="dark"] .mfx-brand img { filter: brightness(0) invert(.92); }
-    .mfx-brand-mark {
-      display: none; width: 32px; height: 32px; border-radius: 10px; align-items: center; justify-content: center;
-      background: linear-gradient(135deg, #c2410c, #ea580c); color: #fff; font-size: 12px; font-weight: 800; letter-spacing: -.03em;
+    .mfx-brand-svg { width: 32px; height: 32px; flex: none; filter: drop-shadow(0 4px 10px rgba(234, 88, 12, .28)); }
+    .mfx-brand-wordmark {
+      font-size: 13.5px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--mfx-text);
     }
+    .mfx-brand-wordmark strong { color: var(--mfx-accent-text); font-weight: 800; }
     .mfx-icon-btn {
       display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px;
-      border: 0; border-radius: 8px; background: transparent; color: var(--mfx-muted); cursor: pointer; flex: none; padding: 0;
+      border: 0; border-radius: 9px; background: transparent; color: var(--mfx-muted); cursor: pointer; flex: none; padding: 0;
     }
     .mfx-icon-btn:hover { background: var(--mfx-hover); color: var(--mfx-text); }
     .mfx-icon-btn svg { width: 16px; height: 16px; }
 
     /* クイック検索トリガー */
     .mfx-cmd-trigger {
-      display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 10px; margin-bottom: 12px;
-      border: 1px solid var(--mfx-border); border-radius: 10px; background: var(--mfx-surface-2);
+      display: flex; align-items: center; gap: 8px; width: 100%; height: 38px; padding: 0 11px; margin-bottom: 14px;
+      border: 1px solid var(--mfx-border); border-radius: 12px; background: var(--mfx-surface-2);
       color: var(--mfx-muted); font-size: 13px; cursor: pointer; text-align: left; box-sizing: border-box;
+      box-shadow: inset 0 1px 2px rgba(15, 23, 42, .03);
     }
-    .mfx-cmd-trigger:hover { background: var(--mfx-hover); border-color: var(--mfx-border-strong); color: var(--mfx-text); }
+    .mfx-cmd-trigger:hover { background: var(--mfx-surface); border-color: var(--mfx-border-strong); color: var(--mfx-text); }
     .mfx-cmd-trigger svg { width: 15px; height: 15px; flex: none; }
     .mfx-cmd-trigger .mfx-nav-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .mfx-kbd {
-      display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px;
+      display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px;
       border: 1px solid var(--mfx-border-strong); border-radius: 6px; background: var(--mfx-surface);
       color: var(--mfx-muted); font-family: inherit; font-size: 11px; font-weight: 600; line-height: 1; box-sizing: border-box;
     }
@@ -1738,42 +2031,55 @@
     .mfx-nav, .mfx-subnav { list-style: none; margin: 0; padding: 0; }
     .mfx-nav { display: flex; flex-direction: column; gap: 3px; }
     .mfx-nav a {
-      position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px;
+      position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 12px;
       color: var(--mfx-text) !important; text-decoration: none !important; font-size: 13.5px; font-weight: 500; line-height: 1.3;
       white-space: nowrap; overflow: hidden;
     }
     .mfx-nav a:hover { background: var(--mfx-hover); }
     .mfx-nav svg { width: 18px; height: 18px; flex: none; color: var(--mfx-muted); }
     .mfx-nav a:hover svg { color: var(--mfx-text); }
-    .mfx-nav .is-active > a { background: var(--mfx-accent-soft); color: var(--mfx-accent-text) !important; font-weight: 600; }
+    .mfx-nav .is-active > a {
+      background: linear-gradient(90deg, var(--mfx-accent-soft), color-mix(in srgb, var(--mfx-accent-soft) 45%, transparent));
+      color: var(--mfx-accent-text) !important; font-weight: 650;
+    }
     .mfx-nav .is-active > a svg { color: var(--mfx-accent); }
     .mfx-nav .is-active > a::before {
-      content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 0 3px 3px 0;
+      content: ''; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3.5px; border-radius: 0 4px 4px 0;
       background: var(--mfx-accent);
     }
-    .mfx-subnav { margin: 4px 0 8px 18px; padding-left: 12px; border-left: 1px solid var(--mfx-border); display: flex; flex-direction: column; gap: 2px; }
-    .mfx-subnav a { padding: 6px 10px; font-size: 12.5px; color: var(--mfx-muted) !important; border-radius: 8px; }
+    .mfx-subnav { margin: 4px 0 8px 19px; padding-left: 12px; border-left: 1.5px solid var(--mfx-border); display: flex; flex-direction: column; gap: 2px; }
+    .mfx-subnav a { padding: 6px 10px; font-size: 12.5px; color: var(--mfx-muted) !important; border-radius: 9px; }
     .mfx-subnav a.is-current { color: var(--mfx-text) !important; font-weight: 600; background: var(--mfx-hover); }
 
+    /* スライドピル付き 3 択テーマセグメントコントロール */
     .mfx-sidebar-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--mfx-border); }
     .mfx-theme-seg {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; padding: 3px;
-      border-radius: 10px; background: var(--mfx-surface-2); border: 1px solid var(--mfx-border);
+      position: relative; display: grid; grid-template-columns: repeat(3, 1fr); padding: 3px;
+      border-radius: 12px; background: var(--mfx-surface-2); border: 1px solid var(--mfx-border);
+      isolation: isolate;
+    }
+    .mfx-theme-seg::before {
+      content: ''; position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 3);
+      border-radius: 9px; background: var(--mfx-surface);
+      box-shadow: 0 2px 6px rgba(15, 23, 42, .10), 0 0 0 1px var(--mfx-border);
+      transform: translateX(calc(var(--mfx-seg-idx, 2) * 100%));
+      z-index: 0; pointer-events: none;
+    }
+    html[data-mfx-theme="dark"] .mfx-theme-seg::before {
+      background: var(--mfx-hover);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, .45), 0 0 0 1px var(--mfx-border-strong);
     }
     .mfx-theme-opt {
-      display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 30px; padding: 0 4px;
-      border: 0; border-radius: 7px; background: transparent; color: var(--mfx-muted); font-size: 11.5px; font-weight: 500;
-      cursor: pointer; white-space: nowrap;
+      position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+      height: 30px; padding: 0 4px; border: 0; border-radius: 9px; background: transparent;
+      color: var(--mfx-muted); font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
     }
     .mfx-theme-opt svg { width: 13px; height: 13px; flex: none; }
     .mfx-theme-opt:hover { color: var(--mfx-text); }
-    .mfx-theme-opt.is-active {
-      background: var(--mfx-surface); color: var(--mfx-text); font-weight: 600;
-      box-shadow: 0 1px 3px rgba(15, 23, 42, .08), 0 0 0 1px var(--mfx-border);
-    }
+    .mfx-theme-opt.is-active { color: var(--mfx-text); font-weight: 650; }
     .mfx-theme-cycle {
       display: none; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 38px;
-      border: 0; border-radius: 10px; background: transparent; color: var(--mfx-muted); font-size: 13px; cursor: pointer;
+      border: 0; border-radius: 11px; background: transparent; color: var(--mfx-muted); font-size: 13px; cursor: pointer;
     }
     .mfx-theme-cycle:hover { background: var(--mfx-hover); color: var(--mfx-text); }
     .mfx-theme-cycle svg { width: 18px; height: 18px; flex: none; }
@@ -1782,9 +2088,6 @@
     html.mfx-sidebar-collapsed #mfx-sidebar { padding: 14px 10px; }
     html.mfx-sidebar-collapsed .mfx-sidebar-head { flex-direction: column; gap: 10px; padding: 2px 0 12px; }
     html.mfx-sidebar-collapsed .mfx-brand { padding: 0; }
-    html.mfx-sidebar-collapsed .mfx-brand img,
-    html.mfx-sidebar-collapsed .mfx-brand-text { display: none; }
-    html.mfx-sidebar-collapsed .mfx-brand-mark { display: inline-flex; }
     html.mfx-sidebar-collapsed .mfx-nav-label {
       position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
       clip-path: inset(50%); white-space: nowrap; border: 0;
@@ -1796,58 +2099,62 @@
     html.mfx-sidebar-collapsed .mfx-nav a { justify-content: center; padding: 10px; }
     html.mfx-sidebar-collapsed .mfx-theme-cycle { display: flex; }
 
-    /* 本文の幅を 1200px 固定から、サイドバーを除いた幅いっぱいに広げる */
+    /* 本文の幅を 1200px 固定から、フローティング・サイドバーを除いた幅いっぱいに広げる */
     .container-large, .header-inner-container {
-      width: auto !important; max-width: 1420px; margin-left: auto !important; margin-right: auto !important;
-      padding-left: 28px; padding-right: 28px; box-sizing: border-box;
+      width: auto !important; max-width: 1440px; margin-left: auto !important; margin-right: auto !important;
+      padding-left: 24px; padding-right: 28px; box-sizing: border-box;
     }
     #main-container, .mf-col-custom-wrapper { width: auto !important; }
 
     /* 本文をモダンなサーフェスカードにのせる */
     .container-large #main-container {
       background: var(--mfx-surface); border: 1px solid var(--mfx-border); border-radius: var(--mfx-radius);
-      box-shadow: var(--mfx-shadow); padding: 26px 28px; margin-top: 4px !important; margin-bottom: 36px; box-sizing: border-box;
+      box-shadow: var(--mfx-shadow), var(--mfx-inner-hi); padding: 28px 30px; margin-top: 4px !important; margin-bottom: 36px; box-sizing: border-box;
     }
     .heading-normal {
-      border: 0 !important; border-left: 4px solid var(--mfx-accent) !important; border-radius: 2px;
-      padding: 2px 0 2px 12px !important; font-weight: 700 !important; letter-spacing: -.01em;
+      display: flex; align-items: center; gap: 10px; border: 0 !important;
+      padding: 4px 0 !important; font-weight: 750 !important; letter-spacing: -.025em;
       background: none !important; color: var(--mfx-text) !important;
+    }
+    .heading-normal::before {
+      content: ''; width: 5px; height: 1.05em; border-radius: 999px; flex: none;
+      background: linear-gradient(180deg, var(--mfx-accent), color-mix(in srgb, var(--mfx-accent) 55%, #fbbf24));
     }
     .plus-color { color: var(--mfx-plus) !important; }
     .minus-color { color: var(--mfx-minus) !important; }
 
     /* タブ・ナビピルをモダンなスタイルに刷新 */
     .nav-tabs {
-      border-bottom: 1px solid var(--mfx-border) !important; display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 18px !important;
+      border-bottom: 1px solid var(--mfx-border) !important; display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 20px !important;
     }
     .nav-tabs > li { float: none !important; margin-bottom: -1px !important; }
     .nav-tabs > li > a {
-      border: 0 !important; border-bottom: 2px solid transparent !important; border-radius: 8px 8px 0 0 !important;
+      border: 0 !important; border-bottom: 2px solid transparent !important; border-radius: 10px 10px 0 0 !important;
       padding: 9px 14px !important; color: var(--mfx-muted) !important; font-weight: 500; background: transparent !important;
     }
     .nav-tabs > li > a:hover { color: var(--mfx-text) !important; background: var(--mfx-hover) !important; }
     .nav-tabs > .active > a, .nav-tabs > .active > a:hover {
-      color: var(--mfx-accent-text) !important; font-weight: 600; border-bottom-color: var(--mfx-accent) !important; background: transparent !important;
+      color: var(--mfx-accent-text) !important; font-weight: 650; border-bottom-color: var(--mfx-accent) !important; background: transparent !important;
     }
     .nav-pills > li > a { border-radius: 999px !important; color: var(--mfx-muted) !important; padding: 6px 14px !important; font-weight: 500; }
     .nav-pills > li > a:hover { background: var(--mfx-hover) !important; color: var(--mfx-text) !important; }
     .nav-pills > .active > a, .nav-pills > .active > a:hover {
-      background: var(--mfx-accent-soft) !important; color: var(--mfx-accent-text) !important; font-weight: 600;
+      background: var(--mfx-accent-soft) !important; color: var(--mfx-accent-text) !important; font-weight: 650;
     }
 
     /* 表 */
     /* overflow: hidden で角を丸めると、セル内のカテゴリ選択メニューが切れて見出し行の固定も効かなくなるので、角のセルを丸める */
     .table {
       border-collapse: separate !important; border-spacing: 0;
-      border: 1px solid var(--mfx-border) !important; border-radius: 12px; background: var(--mfx-surface);
+      border: 1px solid var(--mfx-border) !important; border-radius: 14px; background: var(--mfx-surface);
     }
-    .table thead tr:first-child th:first-child { border-top-left-radius: 12px; }
-    .table thead tr:first-child th:last-child { border-top-right-radius: 12px; }
-    .table tbody tr:last-child td:first-child { border-bottom-left-radius: 12px; }
-    .table tbody tr:last-child td:last-child { border-bottom-right-radius: 12px; }
+    .table thead tr:first-child th:first-child { border-top-left-radius: 14px; }
+    .table thead tr:first-child th:last-child { border-top-right-radius: 14px; }
+    .table tbody tr:last-child td:first-child { border-bottom-left-radius: 14px; }
+    .table tbody tr:last-child td:last-child { border-bottom-right-radius: 14px; }
     .table thead th {
       background: var(--mfx-surface-2) !important; color: var(--mfx-muted) !important;
-      font-weight: 600; font-size: 12px; letter-spacing: .01em;
+      font-weight: 600; font-size: 11.5px; letter-spacing: .02em;
       border: 0 !important; border-bottom: 1px solid var(--mfx-border) !important;
     }
     .table tbody th {
@@ -1857,7 +2164,7 @@
     }
     .table td {
       border: 0 !important; border-top: 1px solid var(--mfx-border) !important;
-      padding-top: 10px !important; padding-bottom: 10px !important; vertical-align: middle !important;
+      padding-top: 11px !important; padding-bottom: 11px !important; vertical-align: middle !important;
     }
     .table tbody tr:first-child td, .table tbody tr:first-child th { border-top: 0 !important; }
     .table-hover tbody tr:hover td { background: var(--mfx-hover) !important; }
@@ -1867,7 +2174,7 @@
     .btn {
       background-image: none !important; text-shadow: none !important; box-shadow: none !important;
       background-color: var(--mfx-surface) !important; color: var(--mfx-text) !important;
-      border: 1px solid var(--mfx-border-strong) !important; border-radius: 9px !important;
+      border: 1px solid var(--mfx-border-strong) !important; border-radius: 10px !important;
       font-weight: 500;
     }
     .btn:hover { background-color: var(--mfx-hover) !important; border-color: var(--mfx-muted) !important; }
@@ -1882,10 +2189,10 @@
     .btn-warning:hover, .btn-primary:hover, .btn-success:hover, .btn-danger:hover { filter: brightness(.94); }
     /* ダークではオレンジのベタ塗りが浮くので、薄いオレンジの地にオレンジの文字と枠で控えめにする */
     html[data-mfx-theme="dark"] .btn.btn-warning, html[data-mfx-theme="dark"] .btn.btn-primary {
-      background-color: var(--mfx-accent-soft) !important; border-color: rgba(255, 138, 61, .45) !important; color: var(--mfx-accent-text) !important;
+      background-color: var(--mfx-accent-soft) !important; border-color: rgba(251, 146, 60, .45) !important; color: var(--mfx-accent-text) !important;
     }
     html[data-mfx-theme="dark"] .btn.btn-warning:hover, html[data-mfx-theme="dark"] .btn.btn-primary:hover {
-      background-color: rgba(255, 138, 61, .2) !important; filter: none;
+      background-color: rgba(251, 146, 60, .2) !important; filter: none;
     }
     /* 「集計期間を変更」「手入力」: 古いメモ帳の画像を隠し、MF がインラインで指定した幅と余白を上書きして高さをそろえる */
     .cf-new-btn img { display: none !important; }
@@ -1894,7 +2201,7 @@
       display: inline-flex !important; align-items: center; justify-content: center; vertical-align: middle; font-weight: 600 !important;
     }
     input[type="text"], input[type="search"], input[type="number"], input[type="password"], select, textarea {
-      border-radius: 9px !important; border: 1px solid var(--mfx-border-strong) !important; box-shadow: none !important;
+      border-radius: 10px !important; border: 1px solid var(--mfx-border-strong) !important; box-shadow: none !important;
       background-color: var(--mfx-surface) !important; color: var(--mfx-text) !important;
     }
     input:disabled, select:disabled, textarea:disabled { background-color: var(--mfx-surface-2) !important; color: var(--mfx-muted) !important; }
@@ -1907,35 +2214,33 @@
       -webkit-appearance: none; appearance: none;
     }
     .dropdown-menu {
-      border-radius: 12px !important; border: 1px solid var(--mfx-border-strong) !important;
+      border-radius: 14px !important; border: 1px solid var(--mfx-border-strong) !important;
       box-shadow: var(--mfx-shadow-lg) !important; background: var(--mfx-surface) !important; padding: 6px !important;
     }
-    .dropdown-menu a { color: var(--mfx-text) !important; border-radius: 7px !important; }
-    /* Bootstrap はサブメニューを開いている親項目・選択中の項目を青地に白文字にするので、上の文字色のままだと読みにくい */
+    .dropdown-menu a { color: var(--mfx-text) !important; border-radius: 8px !important; }
     .dropdown-menu a:hover, .dropdown-menu a:focus, .dropdown-submenu:hover > a { background: var(--mfx-hover) !important; background-image: none !important; }
     .dropdown-menu .active > a { background: var(--mfx-accent-soft) !important; color: var(--mfx-accent-text) !important; }
     .dropdown-menu .disabled > a { color: var(--mfx-muted) !important; }
 
-    /* モーダル・アラート・プログレスバーのモダン化（モーダル内のドロップダウンや Datepicker を切らないよう overflow: hidden は付けない） */
+    /* モーダル・アラート・プログレスバーのモダン化（ドロップダウンや Datepicker を切らないよう overflow: hidden は付けない） */
     .modal {
-      border-radius: 16px !important; border: 1px solid var(--mfx-border-strong) !important;
+      border-radius: 18px !important; border: 1px solid var(--mfx-border-strong) !important;
       box-shadow: var(--mfx-shadow-lg) !important; background: var(--mfx-surface) !important;
     }
-    .modal-header { border-bottom: 1px solid var(--mfx-border) !important; border-radius: 16px 16px 0 0; padding: 16px 20px !important; }
-    .modal-body { padding: 20px !important; }
+    .modal-header { border-bottom: 1px solid var(--mfx-border) !important; border-radius: 18px 18px 0 0; padding: 18px 22px !important; }
+    .modal-body { padding: 22px !important; }
     .modal-footer {
       background: var(--mfx-surface-2) !important; border-top: 1px solid var(--mfx-border) !important;
-      border-radius: 0 0 16px 16px; box-shadow: none !important; padding: 14px 20px !important;
+      border-radius: 0 0 18px 18px; box-shadow: none !important; padding: 14px 22px !important;
     }
-    .modal-backdrop { backdrop-filter: blur(4px); }
+    .modal-backdrop { -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
     .alert {
-      border-radius: 12px !important; border: 1px solid var(--mfx-border) !important;
+      border-radius: 14px !important; border: 1px solid var(--mfx-border) !important;
       border-left: 4px solid var(--mfx-accent) !important; text-shadow: none !important;
     }
     .alert.alert-success { border-left-color: var(--mfx-good) !important; }
     .alert.alert-danger, .alert.alert-error { border-left-color: var(--mfx-minus) !important; }
     .alert.alert-info { border-left-color: var(--mfx-plus) !important; }
-    /* 予算バー内の文字や現在日マーカーを切らないよう高さ固定や overflow: hidden は付けず、古い背景画像だけを外す */
     .progress {
       border-radius: 999px !important; box-shadow: none !important;
       background-color: var(--mfx-surface-2) !important; background-image: none !important;
@@ -1946,24 +2251,40 @@
     .mf-col-custom-ad, [class*="tag-manager-ad"], [id^="div-gpt-ad"], iframe[id^="google_ads"] { display: none !important; }
     .mf-col-custom-content-body { width: 100% !important; float: none !important; }
 
-    /* 入出金ページ: 説明文と月次収支の表を KPI カードに置き換え、カレンダーは開閉式にして一覧を上に寄せる */
+    /* 入出金ページ: スポットライト KPI カード + キャッシュフロー・ビジュアルバー */
     #kakeibo p.explain, #in_out p.explain { display: none !important; }
     .mfx-cf #monthly_total { display: none !important; }
     .mfx-cf:not(.mfx-cal-open) #kakeibo .mf-col-custom-body { display: none !important; }
 
+    .mfx-kpi-shell { display: flex; flex-direction: column; gap: 12px; margin: 16px 0 24px; clear: both; }
     #mfx-summary {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 14px;
-      margin: 14px 0 20px; clear: both; align-items: stretch;
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; gap: 14px; align-items: stretch;
     }
     .mfx-stat {
-      display: flex; flex-direction: column; justify-content: space-between; min-height: 92px;
-      background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 14px;
-      padding: 14px 18px; box-sizing: border-box;
+      position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; min-height: 106px;
+      background: linear-gradient(180deg, var(--mfx-surface), var(--mfx-surface-2));
+      border: 1px solid var(--mfx-border); border-radius: 16px;
+      padding: 16px 20px; box-sizing: border-box; box-shadow: var(--mfx-inner-hi);
     }
+    /* 上端のカラーアクセントバー */
+    .mfx-stat::before {
+      content: ''; position: absolute; inset: 0 0 auto 0; height: 3px; opacity: .85;
+      background: var(--mfx-border);
+    }
+    .mfx-stat.is-income::before { background: linear-gradient(90deg, var(--mfx-plus), transparent 85%); }
+    .mfx-stat.is-expense::before { background: linear-gradient(90deg, var(--mfx-minus), transparent 85%); }
+    .mfx-stat.is-balance::before { background: linear-gradient(90deg, var(--mfx-accent), #fbbf24 55%, transparent 90%); }
+    /* マウス追従スポットライト */
+    .mfx-stat::after {
+      content: ''; position: absolute; inset: 0; pointer-events: none; opacity: 0;
+      background: radial-gradient(240px circle at var(--mfx-mx, 50%) var(--mfx-my, 50%), var(--mfx-spot), transparent 65%);
+    }
+    .mfx-stat:hover::after { opacity: 1; }
+    .mfx-stat > * { position: relative; z-index: 1; }
     .mfx-stat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .mfx-stat-label { font-size: 12px; font-weight: 600; color: var(--mfx-muted); }
+    .mfx-stat-label { font-size: 12px; font-weight: 600; color: var(--mfx-muted); letter-spacing: .01em; }
     .mfx-stat-icon {
-      display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 9px;
+      display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 10px;
       background: var(--mfx-surface); border: 1px solid var(--mfx-border); color: var(--mfx-muted);
     }
     .mfx-stat-icon svg { width: 15px; height: 15px; }
@@ -1971,72 +2292,116 @@
     .mfx-stat.is-expense .mfx-stat-icon { background: var(--mfx-minus-soft); border-color: transparent; color: var(--mfx-minus); }
     .mfx-stat.is-balance .mfx-stat-icon { background: var(--mfx-accent-soft); border-color: transparent; color: var(--mfx-accent-text); }
     .mfx-stat-value {
-      font-size: clamp(18px, 2vw, 24px); font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums;
-      margin-top: 6px; line-height: 1.2; white-space: nowrap;
+      font-size: clamp(20px, 2.2vw, 27px); font-weight: 800; letter-spacing: -.03em; font-variant-numeric: tabular-nums;
+      margin-top: 8px; line-height: 1.15; white-space: nowrap;
     }
-    .mfx-stat-sub { display: flex; align-items: center; gap: 8px; margin-top: 8px; min-height: 20px; }
+    .mfx-stat-sub { display: flex; align-items: center; gap: 8px; margin-top: 10px; min-height: 20px; }
     .mfx-stat-meta { font-size: 11.5px; color: var(--mfx-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .mfx-stat-meter { flex: 1; height: 5px; border-radius: 999px; background: var(--mfx-border); overflow: hidden; }
-    .mfx-stat-meter-fill { display: block; height: 100%; border-radius: 999px; background: var(--mfx-minus); }
+    .mfx-stat-meter { flex: 1; height: 6px; border-radius: 999px; background: var(--mfx-border); overflow: hidden; }
+    .mfx-stat-meter-fill {
+      display: block; height: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, var(--mfx-minus), color-mix(in srgb, var(--mfx-minus) 70%, var(--mfx-accent)));
+      transform-origin: left center;
+    }
     .mfx-rate-badge {
-      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
-      font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+      display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 650; font-variant-numeric: tabular-nums;
     }
     .mfx-rate-badge.is-good { background: var(--mfx-good-soft); color: var(--mfx-good); }
     .mfx-rate-badge.is-bad { background: var(--mfx-minus-soft); color: var(--mfx-minus); }
 
+    /* キャッシュフロー・ビジュアルバー */
+    .mfx-cf-flow {
+      padding: 10px 16px 12px; border-radius: 14px; background: var(--mfx-surface-2); border: 1px solid var(--mfx-border);
+    }
+    .mfx-cf-flow[hidden] { display: none !important; }
+    .mfx-cf-flow-meta {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-size: 11.5px; font-weight: 600; color: var(--mfx-muted); margin-bottom: 7px; font-variant-numeric: tabular-nums;
+    }
+    .mfx-cf-flow-track {
+      display: flex; gap: 3px; height: 8px; border-radius: 999px; overflow: hidden; background: var(--mfx-border);
+    }
+    .mfx-cf-flow-seg { display: block; height: 100%; border-radius: 999px; transform-origin: left center; }
+    .mfx-cf-flow-seg[hidden] { display: none; }
+    .mfx-cf-flow-seg.is-spend { background: linear-gradient(90deg, var(--mfx-minus), #f43f5e); }
+    .mfx-cf-flow-seg.is-save { background: linear-gradient(90deg, #16a34a, #22c55e); }
+    .mfx-cf-flow-seg.is-over { background: linear-gradient(90deg, #f59e0b, var(--mfx-minus)); }
+
     .mfx-summary-actions { display: flex; align-items: center; }
     #mfx-cal-toggle {
-      display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 11px;
+      display: inline-flex; align-items: center; gap: 8px; padding: 11px 15px; border-radius: 13px;
       border: 1px solid var(--mfx-border-strong); background: var(--mfx-surface); color: var(--mfx-text);
-      font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      font-size: 13px; font-weight: 550; cursor: pointer; white-space: nowrap; box-shadow: var(--mfx-inner-hi);
     }
-    #mfx-cal-toggle:hover { background: var(--mfx-hover); }
+    #mfx-cal-toggle:hover { background: var(--mfx-hover); border-color: var(--mfx-muted); }
     #mfx-cal-toggle svg { width: 16px; height: 16px; color: var(--mfx-muted); }
 
     /* 入出金統合ツールバー */
     .mfx-toolbar {
-      display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; margin: 14px 0 12px;
-      background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 14px;
+      display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; margin: 14px 0 14px;
+      background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 16px;
     }
     .mfx-toolbar-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .mfx-search-wrap { position: relative; flex: 1 1 280px; min-width: 220px; display: flex; align-items: center; }
     .mfx-search-icon {
-      position: absolute; left: 11px; display: inline-flex; color: var(--mfx-muted); pointer-events: none;
+      position: absolute; left: 12px; display: inline-flex; color: var(--mfx-muted); pointer-events: none;
     }
     .mfx-search-icon svg { width: 15px; height: 15px; }
     #mfx-filter {
-      width: 100%; height: 36px; margin: 0 !important; padding: 0 36px 0 34px !important; box-sizing: border-box !important;
+      width: 100%; height: 38px; margin: 0 !important; padding: 0 38px 0 36px !important; box-sizing: border-box !important;
       font-size: 13.5px !important; background: var(--mfx-surface) !important;
     }
-    .mfx-search-kbd { position: absolute; right: 9px; pointer-events: none; }
-    .mfx-search-clear { position: absolute; right: 4px; width: 26px; height: 26px; }
+    .mfx-search-kbd { position: absolute; right: 10px; pointer-events: none; }
+    .mfx-search-clear { position: absolute; right: 5px; width: 26px; height: 26px; }
     .mfx-select {
-      height: 36px !important; margin: 0 !important; padding: 0 10px !important; font-size: 13px !important;
+      height: 38px !important; margin: 0 !important; padding: 0 11px !important; font-size: 13px !important;
       max-width: 200px; box-sizing: border-box !important; cursor: pointer;
     }
     .mfx-reset-btn {
-      height: 36px; padding: 0 12px; border: 1px solid var(--mfx-border-strong); border-radius: 9px;
-      background: var(--mfx-surface); color: var(--mfx-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      height: 38px; padding: 0 13px; border: 1px solid var(--mfx-border-strong); border-radius: 10px;
+      background: var(--mfx-surface); color: var(--mfx-muted); font-size: 12.5px; font-weight: 550; cursor: pointer; white-space: nowrap;
     }
     .mfx-reset-btn:hover { background: var(--mfx-hover); color: var(--mfx-text); }
 
-    .mfx-toolbar-bottom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .mfx-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+    .mfx-toolbar-bottom { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    /* スライドインジケーター付きセグメント・チップ */
+    .mfx-chips {
+      position: relative; display: inline-flex; align-items: center; gap: 2px; padding: 3px; max-width: 100%;
+      overflow-x: auto; scrollbar-width: none;
+      border-radius: 999px; background: var(--mfx-surface); border: 1px solid var(--mfx-border); isolation: isolate;
+    }
+    .mfx-chips::-webkit-scrollbar { display: none; }
+    .mfx-chip-glider {
+      position: absolute; top: 3px; bottom: 3px; left: 0; border-radius: 999px; pointer-events: none; z-index: 0; opacity: 0;
+      background: var(--mfx-accent-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mfx-accent) 45%, transparent);
+    }
     .mfx-chip {
-      display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px;
-      border: 1px solid var(--mfx-border-strong); border-radius: 999px; background: var(--mfx-surface);
+      position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px;
+      border: 0; border-radius: 999px; background: transparent;
       color: var(--mfx-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
     }
-    .mfx-chip:hover { background: var(--mfx-hover); color: var(--mfx-text); }
-    .mfx-chip.is-active {
-      background: var(--mfx-accent-soft); border-color: var(--mfx-accent); color: var(--mfx-accent-text); font-weight: 600;
-    }
+    .mfx-chip:hover { color: var(--mfx-text); }
+    .mfx-chip.is-active { color: var(--mfx-accent-text); font-weight: 650; }
     .mfx-chip-badge {
       display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
       border-radius: 999px; background: var(--mfx-warn-badge-bg); color: var(--mfx-warn-badge-fg); font-size: 11px; font-weight: 700;
       font-variant-numeric: tabular-nums; box-sizing: border-box;
     }
+    .mfx-toggle-pill {
+      display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 13px;
+      border: 1px solid var(--mfx-border-strong); border-radius: 999px; background: var(--mfx-surface);
+      color: var(--mfx-muted); font-size: 12.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+    }
+    .mfx-toggle-pill:hover { background: var(--mfx-hover); color: var(--mfx-text); }
+    .mfx-toggle-dot {
+      width: 7px; height: 7px; border-radius: 50%; background: var(--mfx-border-strong);
+    }
+    .mfx-toggle-pill.is-active {
+      background: var(--mfx-accent-soft); border-color: var(--mfx-accent); color: var(--mfx-accent-text); font-weight: 600;
+    }
+    .mfx-toggle-pill.is-active .mfx-toggle-dot { background: var(--mfx-accent); }
+
     .mfx-live-summary {
       margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
       font-size: 12.5px; font-variant-numeric: tabular-nums;
@@ -2044,41 +2409,65 @@
     .mfx-live-count { color: var(--mfx-muted); font-weight: 600; }
     .mfx-live-note { color: var(--mfx-muted); font-size: 11.5px; }
     .mfx-live-warn {
-      padding: 2px 8px; border-radius: 999px; background: var(--mfx-warn-bg); color: var(--mfx-warn-text);
+      padding: 2px 9px; border-radius: 999px; background: var(--mfx-warn-bg); color: var(--mfx-warn-text);
       font-size: 11.5px; font-weight: 600;
     }
     .mfx-live-pill {
-      padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 650;
     }
     .mfx-live-pill.is-plus { background: var(--mfx-plus-soft); color: var(--mfx-plus); }
     .mfx-live-pill.is-minus { background: var(--mfx-minus-soft); color: var(--mfx-minus); }
 
-    /* 明細テーブル */
-    #cf-detail-table thead th { position: sticky; top: 0; z-index: 2; padding: 10px 8px !important; font-size: 12px; }
-    #cf-detail-table td { padding: 8px 8px !important; font-size: 13px; }
+    /* 明細テーブル（カテゴリ色ドット＋モダン行ホバー） */
+    #cf-detail-table thead th { position: sticky; top: 0; z-index: 2; padding: 10px 9px !important; font-size: 11.5px; }
+    #cf-detail-table td { padding: 9px 9px !important; font-size: 13px; }
     #cf-detail-table td.date { white-space: nowrap; color: var(--mfx-muted); font-variant-numeric: tabular-nums; }
     #cf-detail-table td.amount { text-align: right; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
-    #cf-detail-table .btn-small { padding: 3px 9px !important; font-size: 12px !important; border-radius: 7px !important; }
-    #cf-detail-table tr.mfx-transfer-row td { opacity: .78; }
-    #cf-detail-table tr.mf-grayout td { opacity: .55; }
+    #cf-detail-table tr.mfx-major-spend td.amount { font-weight: 800; letter-spacing: -.01em; }
+    #cf-detail-table .btn-small { padding: 3px 9px !important; font-size: 12px !important; border-radius: 8px !important; }
+    #cf-detail-table tr.mfx-transfer-row td { opacity: .76; }
+    #cf-detail-table tr.mf-grayout td { opacity: .52; }
+    #cf-detail-table tbody tr:hover td:first-child { box-shadow: inset 3px 0 0 var(--mfx-accent); }
+    /* 大項目セルのカラー識別ドット（絶対配置でボタン折り返し・行高さ増加・ドロップダウン干渉を防ぐ） */
+    #cf-detail-table td.lctg[data-mfx-tone] { position: relative; padding-left: 22px !important; }
+    #cf-detail-table td.lctg[data-mfx-tone]::before {
+      content: ''; position: absolute; left: 9px; top: 50%; width: 7px; height: 7px; border-radius: 50%;
+      transform: translateY(-50%); pointer-events: none;
+      background: var(--mfx-cat-dot, var(--mfx-tone-neutral));
+    }
+    #cf-detail-table td.lctg[data-mfx-tone="coral"] { --mfx-cat-dot: var(--mfx-tone-coral); }
+    #cf-detail-table td.lctg[data-mfx-tone="teal"] { --mfx-cat-dot: var(--mfx-tone-teal); }
+    #cf-detail-table td.lctg[data-mfx-tone="pink"] { --mfx-cat-dot: var(--mfx-tone-pink); }
+    #cf-detail-table td.lctg[data-mfx-tone="violet"] { --mfx-cat-dot: var(--mfx-tone-violet); }
+    #cf-detail-table td.lctg[data-mfx-tone="sky"] { --mfx-cat-dot: var(--mfx-tone-sky); }
+    #cf-detail-table td.lctg[data-mfx-tone="indigo"] { --mfx-cat-dot: var(--mfx-tone-indigo); }
+    #cf-detail-table td.lctg[data-mfx-tone="emerald"] { --mfx-cat-dot: var(--mfx-tone-emerald); }
+    #cf-detail-table td.lctg[data-mfx-tone="income"] { --mfx-cat-dot: var(--mfx-tone-income); }
+    #cf-detail-table td.lctg[data-mfx-tone="slate"] { --mfx-cat-dot: var(--mfx-tone-slate); }
+    #cf-detail-table td.lctg[data-mfx-tone="warn"] { --mfx-cat-dot: var(--mfx-tone-warn); }
 
-    /* ホーム: 資産の列と中央の列を、Bento Grid 風のダッシュボードにする。id が汎用的なので #home があるページに限る */
+    /* ホーム: スポットライト付き Bento Grid ダッシュボード。id が汎用的なので #home があるページに限る */
     body:has(#home) .container-large #main-container {
       background: transparent !important; border: 0 !important; box-shadow: none !important; padding: 0 !important;
     }
-    body:has(#home) #js-content-body { display: grid !important; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; align-items: start; }
+    body:has(#home) #js-content-body { display: grid !important; grid-template-columns: 332px minmax(0, 1fr); gap: 20px; align-items: start; }
     body:has(#home) :is(#js-content-body, #js-mf-main-content > div)::before,
     body:has(#home) :is(#js-content-body, #js-mf-main-content > div)::after { display: none !important; }
     body:has(#home) :is(.home-col-assets, .mf-col-custom-home) { float: none !important; width: auto !important; margin: 0 !important; padding: 0 !important; }
     body:has(#home) .home-col-assets .main-container-margin-top { margin: 0 !important; display: flex; flex-direction: column; gap: 20px; }
     body:has(#home) #js-mf-main-content > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
     body:has(#home) :is(.home-col-assets #user-info, .home-col-assets section.accounts, #js-mf-main-content > div > *) {
-      background: var(--mfx-surface) !important; border: 1px solid var(--mfx-border); border-radius: var(--mfx-radius);
-      box-shadow: var(--mfx-shadow); padding: 22px !important; margin: 0 !important; box-sizing: border-box; min-width: 0;
+      background-color: var(--mfx-surface) !important;
+      background-image: none !important;
+      border: 1px solid var(--mfx-border); border-radius: var(--mfx-radius);
+      box-shadow: var(--mfx-shadow), var(--mfx-inner-hi); padding: 24px !important; margin: 0 !important; box-sizing: border-box; min-width: 0;
+    }
+    body:has(#home) :is(.home-col-assets #user-info, .home-col-assets section.accounts, #js-mf-main-content > div > *):hover {
+      background-image: radial-gradient(320px circle at var(--mfx-mx, 50%) var(--mfx-my, 50%), var(--mfx-spot), transparent 65%) !important;
     }
     body:has(#home) :is(#cf-info, #assets-info) { grid-column: 1 / -1; }
     body:has(#home) .home-col-assets #user-info .heading-radius-box {
-      font-variant-numeric: tabular-nums; letter-spacing: -.02em;
+      font-variant-numeric: tabular-nums; letter-spacing: -.03em;
     }
 
     /* レスポンシブ: 中幅以下でホームのグリッドとサマリーが窮屈にならないよう折り返す */
@@ -2088,7 +2477,7 @@
       .mfx-summary-actions { grid-column: 1 / -1; justify-content: flex-end; }
     }
     @media (max-width: 980px) {
-      #mfx-summary { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+      #mfx-summary { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
     }
     @media (max-width: 820px) {
       .container-large, .header-inner-container { padding-left: 16px; padding-right: 16px; }
@@ -2099,17 +2488,18 @@
     /* コマンドパレット */
     .mfx-palette-backdrop {
       position: fixed; inset: 0; z-index: 2000; display: flex; align-items: flex-start; justify-content: center;
-      padding: 12vh 16px 24px; background: rgba(15, 23, 42, .45); backdrop-filter: blur(6px);
+      padding: 12vh 16px 24px; background: rgba(7, 9, 14, .48); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
       box-sizing: border-box;
     }
     .mfx-palette-backdrop[hidden] { display: none !important; }
     .mfx-palette {
-      width: 100%; max-width: 560px; max-height: 70vh; display: flex; flex-direction: column; overflow: hidden;
-      background: var(--mfx-surface); border: 1px solid var(--mfx-border-strong); border-radius: 16px;
-      box-shadow: var(--mfx-shadow-lg);
+      width: 100%; max-width: 580px; max-height: 70vh; display: flex; flex-direction: column; overflow: hidden;
+      background: var(--mfx-surface);
+      border: 1px solid var(--mfx-border-strong); border-radius: 20px;
+      box-shadow: var(--mfx-shadow-lg), var(--mfx-inner-hi);
     }
     .mfx-palette-head {
-      display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--mfx-border);
+      display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--mfx-border);
     }
     .mfx-palette-icon { display: inline-flex; color: var(--mfx-muted); }
     .mfx-palette-icon svg { width: 18px; height: 18px; }
@@ -2123,7 +2513,7 @@
       padding: 8px 10px 4px; font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--mfx-muted);
     }
     .mfx-palette-item {
-      display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: 10px;
+      display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 11px; border: 0; border-radius: 11px;
       background: transparent; color: var(--mfx-text); font-size: 13.5px; cursor: pointer; text-align: left; box-sizing: border-box;
     }
     .mfx-palette-item.is-selected { background: var(--mfx-accent-soft); color: var(--mfx-accent-text); font-weight: 600; }
@@ -2134,7 +2524,7 @@
     .mfx-palette-item-group { font-size: 11px; color: var(--mfx-muted); font-weight: 500; flex: none; }
     .mfx-palette-empty { padding: 28px 16px; text-align: center; color: var(--mfx-muted); font-size: 13.5px; }
     .mfx-palette-foot {
-      display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 9px 16px;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 10px 18px;
       border-top: 1px solid var(--mfx-border); background: var(--mfx-surface-2); color: var(--mfx-muted); font-size: 11.5px;
     }
     .mfx-palette-foot span { display: inline-flex; align-items: center; gap: 4px; }
@@ -2161,10 +2551,10 @@
     #kakeibo .monthController { float: none !important; width: auto !important; margin: 0 0 14px !important; }
     #kakeibo .monthController > div { display: flex; align-items: center; gap: 8px; }
     #kakeibo .monthController > div > div { float: none !important; width: auto !important; margin: 0 !important; }
-    #kakeibo .fc-header-title h2 { margin: 0 8px; font-size: 18px; font-weight: 700; line-height: 34px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+    #kakeibo .fc-header-title h2 { margin: 0 8px; font-size: 18px; font-weight: 750; line-height: 34px; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
     #kakeibo .fc-button {
       display: inline-flex; align-items: center; height: 34px; padding: 0 12px; margin: 0 !important; box-sizing: border-box; cursor: pointer;
-      border: 1px solid var(--mfx-border-strong) !important; border-radius: 9px !important; background: var(--mfx-surface) !important; color: var(--mfx-text) !important;
+      border: 1px solid var(--mfx-border-strong) !important; border-radius: 10px !important; background: var(--mfx-surface) !important; color: var(--mfx-text) !important;
     }
     #kakeibo .fc-button:hover { background: var(--mfx-hover) !important; }
     #kakeibo :is(.fc-button-inner, .fc-button-content) {
@@ -2178,24 +2568,23 @@
     #kakeibo th.fc-sat, #kakeibo td.fc-sat .fc-day-number { color: var(--mfx-plus) !important; }
     #kakeibo .fc-day-number { float: none !important; padding: 6px 8px 0 !important; text-align: left; font-size: 12px; font-weight: 600; color: var(--mfx-muted); }
     #kakeibo .fc-today { background: var(--mfx-accent-soft) !important; }
-    #kakeibo .fc-today .fc-day-number { color: var(--mfx-accent-text) !important; font-weight: 700; }
+    #kakeibo .fc-today .fc-day-number { color: var(--mfx-accent-text) !important; font-weight: 750; }
     #kakeibo td.fc-other-month { background: var(--mfx-surface-2) !important; }
     #kakeibo .fc-other-month .fc-day-number, #kakeibo .mfx-ev-other { opacity: .35; }
     #kakeibo :is(.fc-event, .fc-event-inner) { background: transparent !important; border-color: transparent !important; }
     #kakeibo .fc-event-title { font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
     #kakeibo .fc-event .minus-color { font-size: 13px; font-weight: 600; }
-    /* 手入力の鉛筆は 42 マスすべてにあって目に付くので薄くし、マスに乗せたときだけ濃くする */
     #kakeibo .calender-edit-item { opacity: .22; }
     #kakeibo td.fc-widget-content:hover .calender-edit-item, #kakeibo .calender-edit-item:focus-visible { opacity: 1; }
     #kakeibo td.fc-widget-content.mfx-spend {
-      background-image: linear-gradient(var(--mfx-minus), var(--mfx-minus)) !important; background-repeat: no-repeat !important;
+      background-image: linear-gradient(90deg, var(--mfx-minus), #f43f5e) !important; background-repeat: no-repeat !important;
       background-position: left bottom !important; background-size: calc(var(--mfx-spend) * 100%) 4px !important;
     }
 
     /* このスクリプトが足す補助クラス */
     tr.mfx-hidden { display: none; }
     tr.mfx-uncategorized td { background: var(--mfx-warn-bg) !important; }
-    tr.mfx-uncategorized td:first-child { box-shadow: inset 3px 0 0 var(--mfx-warn); }
+    tr.mfx-uncategorized td:first-child { box-shadow: inset 3.5px 0 0 var(--mfx-warn); }
     /* 収支内訳の割合の列。文字の読みやすさを保つため、棒は薄い色にする */
     td.mfx-share {
       background-image: linear-gradient(to right, color-mix(in srgb, var(--mfx-minus) 20%, transparent) var(--mfx-share), transparent 0) !important;
@@ -2206,42 +2595,69 @@
        fill-mode は backwards にして、終わったら元の指定に戻す（both だと終わったあとも transform が残り、
        数字のカードの hover の浮き上がりが効かず、本文の中のモーダル（position: fixed）の基準もずれる） */
     @media (prefers-reduced-motion: no-preference) {
-      @keyframes mfx-rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
-      @keyframes mfx-slide { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
-      @keyframes mfx-pop { from { opacity: 0; transform: translateY(-6px) scale(.98); } to { opacity: 1; transform: none; } }
+      @keyframes mfx-rise {
+        from { opacity: 0; transform: translateY(14px) scale(.99); }
+        to { opacity: 1; transform: none; }
+      }
+      @keyframes mfx-slide {
+        from { opacity: 0; transform: translateX(-10px); }
+        to { opacity: 1; transform: none; }
+      }
+      @keyframes mfx-pop {
+        from { opacity: 0; transform: translateY(-10px) scale(.96); }
+        to { opacity: 1; transform: none; }
+      }
+      @keyframes mfx-grow-x {
+        from { transform: scaleX(0); }
+        to { transform: scaleX(1); }
+      }
+      @keyframes mfx-backdrop-in {
+        from { opacity: 0; }
+        to { opacity: 1; }
+      }
+
       .container-large #main-container,
       /* :is() だと中の #user-info の詳細度になり、下の section.accounts の animation-delay が負けるので :where() にする */
       body:has(#home) :where(.home-col-assets #user-info, .home-col-assets section.accounts, #js-mf-main-content > div > *),
-      .mfx-stat, .mfx-cal-open #kakeibo .mf-col-custom-body {
-        animation: mfx-rise .45s cubic-bezier(.2, .7, .2, 1) backwards;
+      .mfx-stat, .mfx-cf-flow, .mfx-toolbar, .mfx-cal-open #kakeibo .mf-col-custom-body {
+        animation: mfx-rise .52s cubic-bezier(.22, 1, .36, 1) backwards;
       }
-      .mfx-palette { animation: mfx-pop .16s cubic-bezier(.2, .7, .2, 1); }
-      body:has(#home) #js-mf-main-content > div > :nth-child(2), .mfx-stat:nth-child(2) { animation-delay: .05s; }
-      body:has(#home) #js-mf-main-content > div > :nth-child(3), .mfx-stat:nth-child(3) { animation-delay: .1s; }
-      body:has(#home) #js-mf-main-content > div > :nth-child(4) { animation-delay: .15s; }
-      body:has(#home) .home-col-assets section.accounts { animation-delay: .08s; }
-      .mfx-nav > li { animation: mfx-slide .35s cubic-bezier(.2, .7, .2, 1) backwards; }
-      .mfx-nav > li:nth-child(2) { animation-delay: .025s; }
-      .mfx-nav > li:nth-child(3) { animation-delay: .05s; }
-      .mfx-nav > li:nth-child(4) { animation-delay: .075s; }
-      .mfx-nav > li:nth-child(5) { animation-delay: .1s; }
-      .mfx-nav > li:nth-child(6) { animation-delay: .125s; }
-      .mfx-nav > li:nth-child(7) { animation-delay: .15s; }
-      .mfx-nav > li:nth-child(n+8) { animation-delay: .175s; }
-      /* 自前の要素は darkify の対象外なので、色の transition を付けても判定を誤らない */
-      body:has(.global-menu) #wrap, body:has(.global-menu) > footer { transition: margin-left .22s cubic-bezier(.2, .7, .2, 1); }
-      #mfx-sidebar { transition: width .22s cubic-bezier(.2, .7, .2, 1); }
+      body:has(#home) #js-mf-main-content > div > :nth-child(2), .mfx-stat:nth-child(2) { animation-delay: .06s; }
+      body:has(#home) #js-mf-main-content > div > :nth-child(3), .mfx-stat:nth-child(3) { animation-delay: .12s; }
+      body:has(#home) #js-mf-main-content > div > :nth-child(4), .mfx-cf-flow { animation-delay: .16s; }
+      body:has(#home) .home-col-assets section.accounts, .mfx-toolbar { animation-delay: .12s; }
+
+      .mfx-stat-meter-fill, .mfx-cf-flow-seg { animation: mfx-grow-x .7s cubic-bezier(.22, 1, .36, 1) .15s backwards; }
+      .mfx-palette-backdrop { animation: mfx-backdrop-in .18s ease-out; }
+      .mfx-palette { animation: mfx-pop .24s cubic-bezier(.34, 1.35, .64, 1); }
+
+      .mfx-nav > li { animation: mfx-slide .38s cubic-bezier(.22, 1, .36, 1) backwards; }
+      .mfx-nav > li:nth-child(2) { animation-delay: .03s; }
+      .mfx-nav > li:nth-child(3) { animation-delay: .06s; }
+      .mfx-nav > li:nth-child(4) { animation-delay: .09s; }
+      .mfx-nav > li:nth-child(5) { animation-delay: .12s; }
+      .mfx-nav > li:nth-child(6) { animation-delay: .15s; }
+      .mfx-nav > li:nth-child(7) { animation-delay: .18s; }
+      .mfx-nav > li:nth-child(n+8) { animation-delay: .21s; }
+
+      /* 物理感のあるスライドピル・サイドバー伸縮・スポットライト */
+      body:has(.global-menu) #wrap, body:has(.global-menu) > footer { transition: margin-left .28s cubic-bezier(.22, 1, .36, 1); }
+      #mfx-sidebar { transition: width .28s cubic-bezier(.22, 1, .36, 1); }
+      .mfx-theme-seg::before { transition: transform .32s cubic-bezier(.34, 1.08, .64, 1); }
+      .mfx-chips.is-ready .mfx-chip-glider { transition: transform .32s cubic-bezier(.34, 1.08, .64, 1), width .32s cubic-bezier(.34, 1.08, .64, 1), opacity .2s; }
+      .mfx-cf-flow-seg { transition: width .55s cubic-bezier(.22, 1, .36, 1); }
       #kakeibo .calender-edit-item { transition: opacity .15s; }
-      .mfx-nav a, .mfx-cmd-trigger, .mfx-theme-opt, #mfx-theme-toggle, #mfx-cal-toggle, .mfx-chip, .mfx-reset-btn, .mfx-icon-btn {
-        transition: background-color .15s, color .15s, border-color .15s;
+
+      /* 自前の要素は darkify の対象外なので、色の transition を付けても判定を誤らない */
+      .mfx-nav a, .mfx-cmd-trigger, .mfx-theme-opt, #mfx-theme-toggle, #mfx-cal-toggle, .mfx-chip, .mfx-toggle-pill, .mfx-reset-btn, .mfx-icon-btn {
+        transition: background-color .16s, color .16s, border-color .16s, transform .14s;
       }
-      .mfx-nav svg { transition: transform .2s, color .15s; }
-      .mfx-nav a:hover svg { transform: scale(1.1); }
-      /* 浮き上がるのは中にメニューを持たない数字のカードだけ。メニューを持つカードを浮かせると、開いたメニューが隣のカードの下に潜る */
-      .mfx-stat { transition: transform .2s, box-shadow .2s, border-color .2s; }
-      .mfx-stat:hover { transform: translateY(-2px); box-shadow: var(--mfx-shadow); border-color: var(--mfx-border-strong); }
-      #mfx-cal-toggle:active, #mfx-theme-toggle:active, .mfx-chip:active { transform: scale(.97); }
-      ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .28s; }
+      .mfx-nav svg { transition: transform .22s cubic-bezier(.34, 1.56, .64, 1), color .16s; }
+      .mfx-nav a:hover svg { transform: scale(1.12); }
+      .mfx-stat { transition: transform .24s cubic-bezier(.22, 1, .36, 1), box-shadow .24s, border-color .24s; }
+      .mfx-stat::after { transition: opacity .25s ease; }
+      .mfx-stat:hover { transform: translateY(-3px); box-shadow: var(--mfx-shadow-float); border-color: var(--mfx-border-strong); }
+      #mfx-cal-toggle:active, #mfx-theme-toggle:active, .mfx-chip:active, .mfx-toggle-pill:active, .mfx-reset-btn:active { transform: scale(.96); }
     }
   `;
 
@@ -2364,8 +2780,8 @@
   if (typeof module !== 'undefined') {
     module.exports = {
       normalize, matchesQuery, isTypingTarget, isOwnMutation,
-      resolveTheme, nextThemePref, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
-      parseAmount, parseRowAmount, formatAmount, savingsRate, countUp, institutionOptions,
+      resolveTheme, nextThemePref, revealRadius, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
+      parseAmount, parseRowAmount, formatAmount, savingsRate, cashflowBreakdown, categoryTone, countUp, institutionOptions,
       matchesRowFilters, summarizeFilteredRows, filterCommands, spendLevels,
       ratiosToMax, formatYenCompact, shortDateLabel, parseColor, seriesColor, isStackTop, netSeries,
       keyAction, isModalOpen, wrapBesideBars, styleChart,
