@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward ME Tweaks
 // @namespace    https://github.com/moyuu-az/userscripts
-// @version      3.0.0
+// @version      3.0.1
 // @description  Money Forward ME を上部フローティング・ナビバー、入出金 1 行ヘッダー＋右ペイン並列カレンダー、ホーム総資産ヒーロー＋Bento Grid、円形リビール遷移・コマンドパレットを備えた次世代ワークスペースへ再構築する
 // @match        https://moneyforward.com/*
 // @grant        none
@@ -1864,7 +1864,8 @@
   const STYLE = `
     :root {
       --mfx-topbar-h: 76px;
-      --mfx-max-w: 1520px;
+      /* 通常時は視線移動が楽な 1180px に引き締め、入出金の 2 ペイン展開時だけ 1420px に広げる */
+      --mfx-max-w: 1180px;
       --mfx-bg: #f3f4f8;
       --mfx-bg-glow-1: rgba(249, 115, 22, .08);
       --mfx-bg-glow-2: rgba(59, 130, 246, .07);
@@ -1912,6 +1913,9 @@
       --mfx-tone-slate: #64748b;
       --mfx-tone-warn: #d97706;
       --mfx-tone-neutral: #94a3b8;
+    }
+    html.mfx-cf.mfx-cal-open {
+      --mfx-max-w: 1420px;
     }
     html[data-mfx-theme="dark"] {
       color-scheme: dark;
@@ -2007,23 +2011,23 @@
       box-shadow: var(--mfx-shadow-float), var(--mfx-inner-hi);
     }
     .mfx-topbar-main {
-      display: flex; align-items: center; gap: 12px; padding: 8px 14px; min-height: 54px; box-sizing: border-box;
+      display: flex; align-items: center; gap: 10px; padding: 8px 14px; min-height: 54px; box-sizing: border-box;
     }
     .mfx-brand {
-      display: flex; align-items: center; gap: 9px; flex: none; text-decoration: none !important; color: var(--mfx-text) !important;
+      display: flex; align-items: center; gap: 8px; flex: none; text-decoration: none !important; color: var(--mfx-text) !important;
     }
     .mfx-brand-svg { width: 30px; height: 30px; flex: none; filter: drop-shadow(0 4px 10px rgba(234, 88, 12, .26)); }
-    .mfx-brand-wordmark { font-size: 13.5px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; color: var(--mfx-text); }
+    .mfx-brand-wordmark { font-size: 13px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; color: var(--mfx-text); }
     .mfx-brand-wordmark strong { color: var(--mfx-accent-text); font-weight: 800; }
 
     .mfx-top-nav-wrap { flex: 1; min-width: 0; display: flex; justify-content: center; }
     .mfx-top-nav {
-      list-style: none; margin: 0; padding: 0; display: flex; align-items: center; gap: 2px; flex-wrap: nowrap;
+      list-style: none; margin: 0; padding: 0; display: flex; align-items: center; gap: 1px; flex-wrap: nowrap;
     }
     .mfx-top-item { position: relative; }
     .mfx-top-link {
-      display: inline-flex; align-items: center; gap: 6px; padding: 7px 11px; border-radius: 11px;
-      color: var(--mfx-muted) !important; text-decoration: none !important; font-size: 13px; font-weight: 550; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 5px; padding: 7px 9px; border-radius: 10px;
+      color: var(--mfx-muted) !important; text-decoration: none !important; font-size: 12.5px; font-weight: 550; white-space: nowrap;
     }
     .mfx-top-link svg { width: 15px; height: 15px; flex: none; }
     .mfx-top-link .mfx-caret svg { width: 12px; height: 12px; opacity: .65; }
@@ -2271,9 +2275,9 @@
       background: var(--mfx-surface-2); border: 1px solid var(--mfx-border); border-radius: 16px;
       padding: 14px; box-sizing: border-box;
     }
-    @media (min-width: 1380px) {
+    @media (min-width: 1320px) {
       .mfx-cf.mfx-cal-open #transaction {
-        grid-template-columns: minmax(0, 1fr) clamp(380px, 29vw, 430px); gap: 22px;
+        grid-template-columns: minmax(0, 1fr) clamp(380px, 29vw, 420px); gap: 22px;
       }
       .mfx-cf.mfx-cal-open #transaction > #in_out { grid-column: 1; grid-row: 2; }
       .mfx-cf.mfx-cal-open #transaction > .mf-col-custom-wrapper {
@@ -2532,15 +2536,15 @@
     }
     body:has(#home) section#cf-info { grid-column: span 7; order: 2; }
     body:has(#home) div#cf-latest { grid-column: span 5; order: 3; }
-    body:has(#home) section#assets-info { grid-column: span 8; order: 4; }
-    body:has(#home) div.home-manualinput-cfinfo { grid-column: span 4; order: 5; }
-    body:has(#home) section#registered-accounts { grid-column: span 8; order: 6; }
-    body:has(#home) section#registered-manual-accounts { grid-column: span 4; order: 7; }
+    body:has(#home) section#assets-info { grid-column: span 7; order: 4; }
+    body:has(#home) div.home-manualinput-cfinfo { grid-column: span 5; order: 5; }
+    body:has(#home) section#registered-accounts { grid-column: span 7; order: 6; }
+    body:has(#home) section#registered-manual-accounts { grid-column: span 5; order: 7; }
 
     /* レスポンシブ */
-    @media (max-width: 1280px) {
+    @media (max-width: 1220px) {
       .mfx-brand-wordmark, .mfx-cmd-label { display: none; }
-      .mfx-top-link { padding: 6px 8px; font-size: 12.5px; gap: 5px; }
+      .mfx-top-link { padding: 6px 8px; font-size: 12.5px; gap: 4px; }
     }
     @media (max-width: 1120px) {
       body:has(#home) #js-content-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2703,6 +2707,7 @@
       .mfx-palette-backdrop { animation: mfx-backdrop-in .18s ease-out; }
       .mfx-palette { animation: mfx-pop .24s cubic-bezier(.34, 1.2, .64, 1); }
 
+      .mfx-topbar, .container-large, .header-inner-container { transition: max-width .32s cubic-bezier(.22, 1, .36, 1); }
       .mfx-top-pop { transition: opacity .18s ease, transform .22s cubic-bezier(.22, 1, .36, 1), visibility .18s; }
       .mfx-theme-seg::before { transition: transform .32s cubic-bezier(.34, 1.08, .64, 1); }
       .mfx-chips.is-ready .mfx-chip-glider { transition: transform .32s cubic-bezier(.34, 1.08, .64, 1), width .32s cubic-bezier(.34, 1.08, .64, 1), opacity .2s; }
