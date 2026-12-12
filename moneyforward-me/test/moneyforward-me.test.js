@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {
   normalize, matchesQuery, isTypingTarget, isOwnMutation,
   resolveTheme, nextThemePref, revealRadius, parseRgb, luminance, classifyBg, classifyFg, isLightBorder, hasLightBorder,
-  parseAmount, parseRowAmount, formatAmount, savingsRate, cashflowBreakdown, categoryTone, countUp, institutionOptions,
+  parseAmount, parseRowAmount, formatAmount, formatPeriodLabel, savingsRate, cashflowBreakdown, categoryTone, countUp, institutionOptions,
   matchesRowFilters, summarizeFilteredRows, filterCommands, spendLevels,
   ratiosToMax, formatYenCompact, shortDateLabel, parseColor, seriesColor, isStackTop, netSeries,
   keyAction, isModalOpen, wrapBesideBars, styleChart,
@@ -703,7 +703,7 @@ test('filterCommands: タイトル前方一致 > タイトル部分一致 > キ�
   assert.deepEqual(filterCommands(commands, '存在しない'), []);
 });
 
-test('keyAction: コマンドパレット（⌘K/Ctrl+K）・パレット内操作・単発ショートカット（[ c u）・ブラウザ標準操作保護', () => {
+test('keyAction: コマンドパレット（⌘K/Ctrl+K）・パレット内操作・単発ショートカット（c u）・ブラウザ標準操作保護', () => {
   const body = { tagName: 'BODY' };
   const input = { tagName: 'INPUT', value: '' };
   // ⌘K / Ctrl+K
@@ -718,7 +718,6 @@ test('keyAction: コマンドパレット（⌘K/Ctrl+K）・パレット内操�
   assert.equal(keyAction({ key: 'c', metaKey: true, target: body }, input), null);
   assert.equal(keyAction({ key: 'c', ctrlKey: true, target: body }, input), null);
   assert.equal(keyAction({ key: 'u', metaKey: true, target: body }, input), null);
-  assert.equal(keyAction({ key: '[', metaKey: true, target: body }, input), null);
 
   // パレット開時
   assert.equal(keyAction({ key: 'Escape', target: input }, input, false, true), 'palette-close');
@@ -731,17 +730,16 @@ test('keyAction: コマンドパレット（⌘K/Ctrl+K）・パレット内操�
   assert.equal(keyAction({ key: 'ArrowLeft', target: body }, input, false, true), null);
   assert.equal(keyAction({ key: 'c', target: body }, input, false, true), null);
   assert.equal(keyAction({ key: 'u', target: body }, input, false, true), null);
-  assert.equal(keyAction({ key: '[', target: body }, input, false, true), null);
   assert.equal(keyAction({ key: '/', target: body }, input, false, true), null);
   assert.equal(keyAction({ key: 'k', metaKey: true, target: input }, input, false, true), 'palette');
 
-  // 単発ショートカット
-  assert.equal(keyAction({ key: '[', target: body }, input), 'sidebar');
+  // 単発ショートカット（廃止済みの [ は反応しない）
+  assert.equal(keyAction({ key: '[', target: body }, input), null);
   assert.equal(keyAction({ key: 'c', target: body }, input), 'calendar');
   assert.equal(keyAction({ key: 'u', target: body }, input), 'uncategorized');
   assert.equal(keyAction({ key: 'c', shiftKey: true, target: body }, input), null);
   assert.equal(keyAction({ key: 'u', target: input }, input), null); // 入力中は奪わない
-  assert.equal(keyAction({ key: '[', target: body }, input, true), null); // モーダル開時は奪わない
+  assert.equal(keyAction({ key: 'c', target: body }, input, true), null); // モーダル開時は奪わない
 });
 
 test('revealRadius: クリック位置から画面四隅までの最大距離を整数に切り上げて返す', () => {
@@ -818,4 +816,16 @@ test('styleChart: 面グラフ（line + fill）は縦グラデーション関数
   // borderColor のみ指定された系列も mfxBg に取り込まれてクラッシュしない
   assert.equal(chart.config.data.datasets[1].mfxBg, '#16A34A');
   assert.equal(bg1({ type: 'legend' }), 'rgba(22, 163, 74, 1)');
+});
+
+test('formatPeriodLabel: 1 日〜月末の同月範囲は「YYYY年M月」、途中日や月またぎは短縮範囲、それ以外はそのまま', () => {
+  assert.equal(formatPeriodLabel('2026/12/01 - 2026/12/31'), '2026年12月');
+  assert.equal(formatPeriodLabel('2026/05/01 〜 2026/05/31'), '2026年5月');
+  assert.equal(formatPeriodLabel('2026/02/01 ～ 2026/02/28'), '2026年2月');
+  assert.equal(formatPeriodLabel('2026/12/01 - 2026/12/15'), '2026/12/1 – 12/15');
+  assert.equal(formatPeriodLabel('2026/11/25 — 2026/12/24'), '2026/11/25 – 12/24');
+  assert.equal(formatPeriodLabel('2025/12/25 - 2026/01/24'), '2025/12/25 – 2026/1/24');
+  assert.equal(formatPeriodLabel('2026年12月'), '2026年12月');
+  assert.equal(formatPeriodLabel(''), '');
+  assert.equal(formatPeriodLabel(null), '');
 });
