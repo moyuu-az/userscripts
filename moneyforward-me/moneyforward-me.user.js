@@ -2333,7 +2333,7 @@
     refresh();
   }
 
-  function main() {
+  function init() {
     // document-start で配色と骨組みの CSS を先に入れ、MF の画面が一瞬だけ白く出る（ダークモード時のちらつき）のを防ぐ
     const style = document.createElement('style');
     style.textContent = STYLE;
@@ -2348,6 +2348,17 @@
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onReady, { once: true });
     else onReady();
+  }
+
+  function main() {
+    // 一部の実行環境では document-start 時点で document.documentElement がまだ null のことがあるため生成を待つ
+    if (document.documentElement) return init();
+    const obs = new MutationObserver(() => {
+      if (!document.documentElement) return;
+      obs.disconnect();
+      init();
+    });
+    obs.observe(document, { childList: true });
   }
 
   if (typeof module !== 'undefined') {
