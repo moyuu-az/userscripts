@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward ME Tweaks
 // @namespace    https://github.com/moyuu-az/userscripts
-// @version      3.0.1
+// @version      3.0.2
 // @description  Money Forward ME を上部フローティング・ナビバー、入出金 1 行ヘッダー＋右ペイン並列カレンダー、ホーム総資産ヒーロー＋Bento Grid、円形リビール遷移・コマンドパレットを備えた次世代ワークスペースへ再構築する
 // @match        https://moneyforward.com/*
 // @grant        none
@@ -1129,10 +1129,12 @@
     }
     if (!round && typeof tip.callbacks.labelColor !== 'function') {
       tip.callbacks.labelColor = (item) => {
-        const c = typeof item.dataset?.borderColor === 'string'
-          ? item.dataset.borderColor
-          : typeof item.dataset?.backgroundColor === 'string'
-            ? item.dataset.backgroundColor
+        // 棒グラフは積み上げ隙間用に borderColor=surface（白/黒）を入れているため、必ず backgroundColor（文字列）を優先する。
+        // 面グラフ（backgroundColor がグラデーション関数）のときだけ borderColor を使う
+        const c = typeof item.dataset?.backgroundColor === 'string'
+          ? item.dataset.backgroundColor
+          : typeof item.dataset?.borderColor === 'string'
+            ? item.dataset.borderColor
             : t.text;
         return { borderColor: c, backgroundColor: c };
       };
@@ -1141,18 +1143,25 @@
     legend.labels = { ...legend.labels, color: t.text, usePointStyle: true, pointStyle: 'rectRounded', boxWidth: 8, boxHeight: 8, padding: 14 };
     if (plugins.legendBorderBox) plugins.legendBorderBox.enabled = false;
 
+    const singleCategoryBar = chart.config.type === 'bar' && (data.labels?.length ?? 0) === 1;
+
     if (round) {
       o.cutout = data.datasets.length > 1 ? '42%' : '66%';
       if (plugins.pieDataLabels) plugins.pieDataLabels.enabled = false;
       if (plugins.centerText) plugins.centerText = false;
     } else {
-      o.interaction = { mode: 'index', intersect: false };
+      // ラベルが 1 件だけの棒グラフ（バランスシート等）は空白ホバーで常時ツールチップが出ないよう要素交差時のみ表示する
+      o.interaction = singleCategoryBar ? { mode: 'nearest', intersect: true } : { mode: 'index', intersect: false };
       tip.filter = (item) => Number(item.raw) !== 0 && item.raw != null;
       tip.itemSort = (a, b) => !!b.dataset.mfxNet - !!a.dataset.mfxNet || Math.abs(Number(b.raw)) - Math.abs(Number(a.raw));
       for (const [id, scale] of Object.entries(o.scales ?? {})) {
         const value = id.startsWith('y');
         scale.grid = { ...scale.grid, display: value, color: t.grid, drawTicks: false };
         scale.border = { ...scale.border, display: false };
+        // 目盛りに「万・億」を直接付けるため、「金額 (万円)」のような単位重複タイトルは隠す
+        if (value && scale.title?.text && /万円/.test(String(scale.title.text))) {
+          scale.title = { ...scale.title, display: false };
+        }
         scale.ticks = {
           ...scale.ticks, color: t.muted, padding: 8, maxRotation: 0, autoSkipPadding: 16,
           callback: value ? (v) => formatYenCompact(v) : function (v) { return shortDateLabel(this.getLabelForValue(v)); },
@@ -1201,7 +1210,10 @@
       } else if (type === 'bar') {
         const stacked = !!o.scales?.x?.stacked || !!o.scales?.y?.stacked;
         Object.assign(ds, {
-          backgroundColor: seriesColor(base, t.dark), maxBarThickness: 28, borderSkipped: 'start',
+          backgroundColor: seriesColor(base, t.dark),
+          maxBarThickness: singleCategoryBar ? 120 : 28,
+          ...(singleCategoryBar ? { categoryPercentage: 0.65, barPercentage: 0.85 } : {}),
+          borderSkipped: 'start',
           borderRadius: (ctx) => (isStackTop(ctx.chart.data.datasets, di, ctx.dataIndex, (j) => ctx.chart.isDatasetVisible(j)) ? 6 : 0),
           borderColor: t.surface, borderWidth: stacked ? { top: 2, right: 0, bottom: 0, left: 0 } : 0,
         });
